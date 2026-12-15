@@ -2884,10 +2884,10 @@ index 0000000..ad0f4b5
 +};
 diff --git a/src/story/lighting.js b/src/story/lighting.js
 new file mode 100644
-index 0000000..ed0f10c
+index 0000000..a4d7371
 --- /dev/null
 +++ b/src/story/lighting.js
-@@ -0,0 +1,2418 @@
+@@ -0,0 +1,2423 @@
 +import { UnityProgram } from "../engine/glsl.js";
 +import { untracked } from "../engine/gltrack.js";
 +import { GLTarget } from "../engine/texture.js";
@@ -4425,7 +4425,7 @@ index 0000000..ed0f10c
 +           // skylight, the ceiling's lights: kind "dir", the default) the same for all. `local` between the two
 +           local: Number.isFinite(p.local) && (p.local > 0 || (own && Number.isFinite(own.local))) ? p.local
 +                : p.kind === "point" ? 1 : 0,
-+           side: Number.isFinite(p.side) ? p.side : 0, edgeShade: p.edgeShade || 0, edgeShadeW: p.edgeShadeW || 0.07, edgeShadeSide: [1, 2, 3].includes(+p.edgeShadeSide) ? +p.edgeShadeSide : 0, lights: (Array.isArray(p.lights) ? p.lights : []).slice(0, 2).map(otherLight),
++           side: Number.isFinite(p.side) ? p.side : 0, edgeShade: p.edgeShade || 0, edgeShadeW: p.edgeShadeW || 0.07, edgeShadeSide: [1, 2, 3].includes(+p.edgeShadeSide) ? +p.edgeShadeSide : 0, edgeBoth: !!p.edgeBoth, lights: (Array.isArray(p.lights) ? p.lights : []).slice(0, 2).map(otherLight),
 +           env: envOf(read),
 +           back: !!p.back, src: Array.isArray(p.src) ? p.src : read ? read.src : [0.5, 0.75], strong: p.strong || "auto",
 +           strength: Number.isFinite(p.strength) ? p.strength : 1 };
@@ -4783,7 +4783,7 @@ index 0000000..ed0f10c
 +                deepen: 0, rim: [1, 1, 1], rimAmt: 0, form: 0, normRim: 0, edge: 0, edgeW: 0.03, edgeStep: 12, edgeDeep: 0.3, edgeSlope: 0, slope: 5, paintSide: 0,
 +                rimW: 0.004, back: 0, rays: 0, strong: 0, dir: S ? S.dir : [0, 1], src: S ? S.src : [0.5, 0.75],
 +                bounce: 0, bounceW: 0.003, envL: [0, 0, 0], envR: [0, 0, 0], envT: [0, 0, 0], envB: [0, 0, 0],
-+                glow: 0, glowChar: 0, glowT: 0.75, local: 0, side: 0, edgeShade: 0, edgeShadeW: 0.07, edgeShadeSide: 0,
++                glow: 0, glowChar: 0, glowT: 0.75, local: 0, side: 0, edgeShade: 0, edgeShadeW: 0.07, edgeShadeSide: 0, edgeBoth: 0,
 +                x0rim: [1, 1, 1], x0amt: 0, x0dir: [0, 1], x0src: [0.5, 0.5], x0point: 0,
 +                x1rim: [1, 1, 1], x1amt: 0, x1dir: [0, 1], x1src: [0.5, 0.5], x1point: 0 };
 +    if (!mode || !S) return z;
@@ -4823,7 +4823,8 @@ index 0000000..ed0f10c
 +             glow: (S.glow + back * STRONG.glow) * k * pl(PLUS.glow),
 +             glowChar: (S.glowChar + strong * STRONG.glowChar) * k * pl(PLUS.glow), glowT: S.glowT,
 +             local: S.local, side: this.sideOn ? S.side * k * pl(PLUS.side) : 0,
-+             edgeShade: this.sideOn ? S.edgeShade * k * pl(PLUS.side) : 0, edgeShadeW: S.edgeShadeW * (this.both ? this.bothW : 1), edgeShadeSide: [1, 2, 3].includes(+S.edgeShadeSide) ? +S.edgeShadeSide : 0,
++             edgeShade: this.sideOn ? S.edgeShade * k * pl(PLUS.side) : 0, edgeShadeW: S.edgeShadeW * (this.both || S.edgeBoth ? this.bothW : 1), edgeShadeSide: [1, 2, 3].includes(+S.edgeShadeSide) ? +S.edgeShadeSide : 0,
++             edgeBoth: this.both || S.edgeBoth ? 1 : 0,
 +             x0rim: X(0) ? X(0).rim : [1, 1, 1], x0amt: xa(0), x0dir: X(0) ? X(0).dir : [0, 1],
 +             x0src: X(0) ? X(0).src : [0.5, 0.5], x0point: X(0) ? X(0).point : 0,
 +             x1rim: X(1) ? X(1).rim : [1, 1, 1], x1amt: xa(1), x1dir: X(1) ? X(1).dir : [0, 1],
@@ -4831,6 +4832,10 @@ index 0000000..ed0f10c
 +  }
 +
 +  // eases the values toward their targets (a time constant of 0.6 s; a new session's first frame takes them at once)
++  // the edge shade on both sides now: the switch (setLighting both) or the stage's own (its edgeBoth: play.js gives it to
++  // the stages without the side shade), eased with the other values (on past half way)
++  _both() { return this.both || !!(this.cur && this.cur.edgeBoth > 0.5); }
++
 +  _ease(T) {
 +    const now = performance.now(), dt = this._last ? Math.min(0.25, (now - this._last) / 1000) : 1e9;
 +    this._last = now;
@@ -5076,7 +5081,7 @@ index 0000000..ed0f10c
 +      hl[k] = d && V.hairL ? V.hairL.get(d) || 0 : 0;
 +      const dir = L ? L.dir : c.dir;
 +      dirs[k * 2] = dir[0]; dirs[k * 2 + 1] = dir[1];
-+      if (this.both) {
++      if (this._both()) {
 +        const ax = Math.abs(dir[0]), H = L || this;
 +        if (ax > BOTH_FLIP) H.bothNow = dir[0] < 0 ? -1 : 1;
 +        else if (!H.bothNow) H.bothNow = this.bothSide;
@@ -5108,11 +5113,11 @@ index 0000000..ed0f10c
 +        else if (L.box.w > 0) { mx[k * 2] = L.box.mid; mx[k * 2 + 1] = MID_NECK_W * L.box.w; }
 +        if (c.edgeShade > 0.001 && !flat) {
 +          const f = clamp((Math.abs(dir[0]) - 0.25) / 0.45, 0, 1);
-+          ek[k] = clamp(c.edgeShade, 0, 1) * (this.both ? Math.max(BOTH_MIN_K, f) : f);
++          ek[k] = clamp(c.edgeShade, 0, 1) * (this._both() ? Math.max(BOTH_MIN_K, f) : f);
 +        }
 +      }
 +    }
-+    this.bothU = this.both ? { a: { "uDirs[0]": { v2: bdA }, "uBothW[0]": { v1: bwA } }, b: { "uDirs[0]": { v2: bdB }, "uBothW[0]": { v1: bwB } } } : null;
++    this.bothU = this._both() ? { a: { "uDirs[0]": { v2: bdA }, "uBothW[0]": { v1: bwA } }, b: { "uDirs[0]": { v2: bdB }, "uBothW[0]": { v1: bwB } } } : null;
 +    return { "uBothW[0]": { v1: new Float32Array(8).fill(1) }, "uDirs[0]": { v2: dirs }, "uKeys[0]": { v1: keys }, "uOn[0]": { v1: ons }, "uXDirs[0]": { v2: xd },
 +             "uXKeys[0]": { v1: xk }, "uSideB[0]": { v2: sb }, "uSideN[0]": { v2: sn }, "uSideY[0]": { v1: sy },
 +             "uSideK[0]": { v1: sk }, "uEdgeK[0]": { v1: ek },
@@ -5129,7 +5134,7 @@ index 0000000..ed0f10c
 +      this.parts.sides = !!c && c.paintSide > 0.001;                        // the sides of the artist's shadows too
 +      // the depth target only when read (depthUsed): FS_PARTS normalAt (uForm), edgeRay (uEdge), FS_RIM (uNormRim)
 +      this.parts.depthNeed = !!c && (c.form > 0.001 || c.normRim > 0.001 || c.edge > 0.001);
-+      this.parts.wide = c && c.edgeShade > 0.001 ? Math.max(EDGE_WIDE, Math.min(EDGE_WIDE_MAX, 1.2 * c.edgeShadeW * (this.both ? 1 + this.bothTilt : 1) * this._scaleMax())) : 0;            // the figures out of the screen too
++      this.parts.wide = c && c.edgeShade > 0.001 ? Math.max(EDGE_WIDE, Math.min(EDGE_WIDE_MAX, 1.2 * c.edgeShadeW * (this._both() ? 1 + this.bothTilt : 1) * this._scaleMax())) : 0;            // the figures out of the screen too
 +      this.parts.neck = !!c && (c.edgeShade > 0.001 || c.side > 0.001);     // the neck's cover (its shade)
 +      // each figure on its own for the edge shade (its box this frame: _charLights, _tileOf)
 +      this.parts.tiles = this.perChar && this.parts.wide > 0 ? new Map([...this.chars].filter(([, L]) => L.tile).map(([d, L]) => [d, L.tile])) : null;
@@ -5160,7 +5165,7 @@ index 0000000..ed0f10c
 +    const gl = this.gl, c = this.cur, h = R.size.h;
 +    const px = [1 / R.size.w, 1 / R.size.h], V = this.views, cu = this._charUniforms(V, on);
 +    const sk = this._scaleMax(), bw = h * c.edgeShadeW * sk;   // the largest character's factor and edge shade (px)
-+    const field = V && V.wide && c.edgeShade > 0.001 && c.edgeShadeSide > 1.5 ? this._edgeField(V, bw * (this.both ? 1 + this.bothTilt : 1)) : null;
++    const field = V && V.wide && c.edgeShade > 0.001 && c.edgeShadeSide > 1.5 ? this._edgeField(V, bw * (this._both() ? 1 + this.bothTilt : 1)) : null;
 +    // the neck's shape (FS_PARTS neckKeep: no shade computed on it)
 +    const neck = V && V.neck ? V.neck : null;
 +    const pu = V && { uPx: px, uDir: c.dir, uCast0: h * c.cast, uEps: 0.5 / (V.order + 1),
@@ -5175,7 +5180,7 @@ index 0000000..ed0f10c
 +                      uCharOn: V.cwide ? 1 : 0, "uTileW[0]": { v4: V.tileW || new Float32Array(32) },
 +                      "uTileA[0]": { v4: V.tileA || new Float32Array(32) },
 +                      uFieldSize: V.cwide ? [V.cwide.width, V.cwide.height] : V.wide ? [V.wide.width, V.wide.height] : [1, 1],
-+                      uNeckOn: neck ? 1 : 0, uNape: this.nape, uNapeBand: this.both ? 1 : 0, uBothPass: 0, uFlatOn: 0, uFlatB: 1, uRowOn: 0, uRowSize: [1, 1], uArmSide: this.armSides ? 1 : 0, uOthFar: this.armOverFar ? 1 : 0, uOthSeen: this.armOverSeen ? 1 : 0, uOthLit: this.overLitSkip ? 1 : 0, uHandHair: (this.handOverHair ? 1 : 0) + (this.propOverHair ? 2 : 0), uBothLitK: this.bothLitK, uBothLitSoft: this.bothLitSoft, uEdgeHair: this.hair, uHairLight: this.hairLight, ...cu };
++                      uNeckOn: neck ? 1 : 0, uNape: this.nape, uNapeBand: this._both() ? 1 : 0, uBothPass: 0, uFlatOn: 0, uFlatB: 1, uRowOn: 0, uRowSize: [1, 1], uArmSide: this.armSides ? 1 : 0, uOthFar: this.armOverFar ? 1 : 0, uOthSeen: this.armOverSeen ? 1 : 0, uOthLit: this.overLitSkip ? 1 : 0, uHandHair: (this.handOverHair ? 1 : 0) + (this.propOverHair ? 2 : 0), uBothLitK: this.bothLitK, uBothLitSoft: this.bothLitSoft, uEdgeHair: this.hair, uHairLight: this.hairLight, ...cu };
 +    const pt = V && [["uInfo", V.info], ["uTone", V.tone], ["uPaint", V.paint], ["uBase", V.base], ["uNorm", V.depth],
 +                     ["uSoft", c.edge > 0.001 ? this._soft(R, V.info) : V.info], ["uWide", V.wide || V.info],
 +                     ["uField", field || V.info], ["uNeckM", neck || V.info], ["uCWide", V.cwide || V.info]];

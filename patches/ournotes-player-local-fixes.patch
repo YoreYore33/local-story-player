@@ -1353,10 +1353,10 @@ index 0000000..f5017a5
 +               rigOf } = depthKit();
 diff --git a/src/story/lighting-parts.js b/src/story/lighting-parts.js
 new file mode 100644
-index 0000000..f89c4b8
+index 0000000..d8edbc0
 --- /dev/null
 +++ b/src/story/lighting-parts.js
-@@ -0,0 +1,1411 @@
+@@ -0,0 +1,1454 @@
 +import { UnityProgram, sharedProgram } from "../engine/glsl.js";
 +import { untracked } from "../engine/gltrack.js";
 +import { GLTarget } from "../engine/texture.js";
@@ -1522,6 +1522,25 @@ index 0000000..f89c4b8
 +// (armSides) the info's b added by lighting-depth.js armParts' value (2 the left arm, 3 the right)
 +const ARM_SIDE_B = [0, 0, 0.125, 0.25];
 +const toneKey = (c) => [0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2], 3 * (c[0] - c[1]), 3 * (c[1] - c[2])];
++// (faceTone) the model's skin shadow colour: the multiplies' of its skin with one of its own (a hand, the neck, the
++// legs), by their sizes: warm, its shadow colour warm, its colour nearer the face's than the hair's; like the face
++// (TONE_NEAR), else any of them, else SKIN_TONE
++const SKIN_TONE = [0.95, 0.83, 0.82];
++export const skinTone = ({ own, base, tone, size, faceC, hairC }) => {
++  const K = faceC && toneKey(faceC), at = (a, i) => [a[i * 3], a[i * 3 + 1], a[i * 3 + 2]];
++  const d2 = (a, b) => (a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2;
++  const like = [0, 0, 0, 0], any = [0, 0, 0, 0];
++  for (let i = 0; i < own.length; i++) {
++    if (!own[i] || !(size[i] > 0)) continue;
++    const c = at(base, i), t = at(tone, i);
++    if (warmOf(c) <= TONE_WARM || warmOf(t) <= TONE_WARM || (faceC && hairC && d2(c, hairC) <= d2(c, faceC))) continue;
++    const k = toneKey(c), near = K && Math.hypot(k[0] - K[0], k[1] - K[1], k[2] - K[2]);
++    if (K && near >= TONE_NEAR_TOUCH) continue;
++    for (const s of K && near < TONE_NEAR ? [like, any] : [any]) { for (let j = 0; j < 3; j++) s[j] += t[j] * size[i]; s[3] += size[i]; }
++  }
++  const s = like[3] > 0 ? like : any;
++  return s[3] > 0 ? [s[0] / s[3], s[1] / s[3], s[2] / s[3]] : SKIN_TONE.slice();
++};
 +const TURNS_EVERY = 400;                   // the turns' depth again at most this often (ms)
 +const NORMAL_Z = 1;                        // the turns' depth this deep for the normals
 +const FLAT = 0.04;                         // a drawable whose depth varies less than this part of its size: flat (the
@@ -1594,6 +1613,12 @@ index 0000000..f89c4b8
 +    this.propTone = false;                 // a part of its own (7) with a multiply of its own: its touching like parts'
 +                                           // where they are more of it (toneG; 2026-12-09: まるくん's head blue, the rest
 +                                           // the mean); false: its own, as before (setLighting propTone)
++    this.faceTone = false;                 // the face's (2) skin with a shadow colour of its own that is not warm (the
++                                           // fringe's shadow drawn on it, a blue: 愛音's whole face blue with `amb`,
++                                           // 2026-12-18): "model" the model's mean, as the faces with none of their own
++                                           // have (燈's); "skin" all the face's skin the model's skin's (skinTone: the
++                                           // hands', the neck's), the neck's (4) too;
++                                           // false: its own, as before (setLighting faceTone)
 +    this.armTone = "model";                // the shadow colour of an arm's part with no multiply of its own: "near" the
 +                                           // nearest part's like it (2026-12-09: a hand's as its forearm's skin), "model"
 +                                           // the model's mean (as before; setLighting armTone)
@@ -2325,6 +2350,18 @@ index 0000000..f89c4b8
 +  }
 +
 +  // ------------------------------------------------------------- per frame
++  // (faceTone) the shadow colour of the face's warm part `i`, or null: its own (or the mean, with none)
++  _faceTone(m, i) {
++    if (this.faceTone !== "skin") {
++      // (the face's own colour only: the fringe's shadow drawn as a part of its own keeps its blue, as before)
++      if (!m.own[i] || !m.faceC || m.tone[i * 3] - m.tone[i * 3 + 2] > TONE_COOL) return null;
++      const k = toneKey([m.base[i * 3], m.base[i * 3 + 1], m.base[i * 3 + 2]]), f = toneKey(m.faceC);
++      return Math.hypot(k[0] - f[0], k[1] - f[1], k[2] - f[2]) < TONE_NEAR ? m.mean : null;
++    }
++    if (!m.faceT || m.faceTOf !== m.faceC) { m.faceTOf = m.faceC; m.faceT = skinTone(m); }
++    return m.faceT;
++  }
++
 +  // the info, tone and paint targets of the frame's characters; null without Live2D characters
 +  draw(R, frame) {
 +    const gl = this.gl, w = R.size.w, h = R.size.h;
@@ -2557,6 +2594,12 @@ index 0000000..f89c4b8
 +      // (armToneHue: skin not from the clothes it touches, m.toneNH)
 +      // (bodyTone) the body's (1): of the other hue than the model's mean only (m.toneB); (propTone) a part of its own
 +      // (7) with a multiply of its own as its like parts touching it (m.toneG)
++      // (faceTone) the face's warm parts (its skin, its lines, the mouth; not the eyes' white)
++      // ("skin") the neck's layer (4) too, all its skin one colour: 海鈴's collarbones (ArtMesh184) with no multiply
++      // of their own had the model's mean, the neck above them the skin's, a line between the two (2026-12-18)
++      const ft = this.faceTone && (il === 2 || this.faceTone === "skin" && il === 1 && layerOf(it, m) === 4)
++        && b[i * 3] - b[i * 3 + 2] > TONE_WARM ? this._faceTone(m, i) : null;
++      const ot = ht || ft;
 +      const tt = this.armTone === "near" && il === 6 ? (this.armToneHue ? m.toneNH : m.toneN)
 +        : this.armTone === "near" && this.bodyTone && il === 1 ? m.toneB : this.propTone && il === 7 ? m.toneG : t;
 +      // (whole) the figures all of whose parts are the whole (3): no head found (stills, stamps)
@@ -2567,7 +2610,7 @@ index 0000000..f89c4b8
 +        acc[0] += b[i * 3] * w; acc[1] += b[i * 3 + 1] * w; acc[2] += b[i * 3 + 2] * w; acc[3] += w; hairAcc.set(d, acc);
 +      }
 +      put(prog, it, xi(order.get(it), chars.get(d) / 16, infoB(it, m), sheerMode(m, i, mode),
-+                       ht ? ht[0] : tt[i * 3], ht ? ht[1] : tt[i * 3 + 1], ht ? ht[2] : tt[i * 3 + 2],
++                       ot ? ot[0] : tt[i * 3], ot ? ot[1] : tt[i * 3 + 1], ot ? ot[2] : tt[i * 3 + 2],
 +                       b[i * 3], b[i * 3 + 1], b[i * 3 + 2], w / 2, h / 2, m.maps[m.texOf[i]] || this._noMap()));
 +      gl.bindVertexArray(q ? q.vao : this._vaoZ(d, m, prog));
 +      const s = d.slots[i];
@@ -2937,10 +2980,10 @@ index 0000000..ad0f4b5
 +};
 diff --git a/src/story/lighting.js b/src/story/lighting.js
 new file mode 100644
-index 0000000..b95ad1a
+index 0000000..af83427
 --- /dev/null
 +++ b/src/story/lighting.js
-@@ -0,0 +1,2547 @@
+@@ -0,0 +1,2611 @@
 +import { UnityProgram } from "../engine/glsl.js";
 +import { untracked } from "../engine/gltrack.js";
 +import { GLTarget } from "../engine/texture.js";
@@ -3115,6 +3158,7 @@ index 0000000..b95ad1a
 +uniform float uNape; uniform float uNapeBand; uniform float uBothW[8];
 +// (both) the pass of the edge shade: 1 the far side's, 2 the lit side's (mirrored); the lit side's band on the clothes
 +// (not the hair) uBothLitK as strong, its edge uBothLitSoft softer (0 as the far side's, 1 fading over the band)
++uniform float uSideLit; uniform vec3 uMulShadow;   // (sideLight) the edge shade's bands lit instead: see main's end
 +uniform float uBothPass; uniform float uBothLitK; uniform float uBothLitSoft;
 +// (sideBoth) per character: the lit side's band, of the far side's (1 both sides alike: setLighting both; the one-side
 +// shade turning to both sides as the light turns from the side to above or below: 0 from the side, 1 straight above),
@@ -3161,27 +3205,25 @@ index 0000000..b95ad1a
 +// screen. So its outline is its own (not one guessed from those behind it: an arm with a neighbour just behind it was
 +// no outline, the arms of five standing close unshaded), and where one in front covers its side, the edge of that one
 +// (the band along what is seen: its outline under the one in front left only a bulge where it came out, 燈's waist)
++// (ch: always this pixel's figure, me.g; its tile once in globals, gTW gTA: main)
++vec4 gTW = vec4(0.0), gTA = vec4(0.0);
 +vec4 wideAt(vec2 q, float ch) {
 +  vec2 wq = 0.5 + (q - 0.5) * uWideS;
 +  if (uCharOn > 0.5) {
-+    int k = clamp(int(floor(ch * 16.0 + 0.5)) - 1, 0, 7);
-+    vec4 T = uTileW[k];
-+    if (wq.x < T.x || wq.y < T.y || wq.x > T.z || wq.y > T.w) return vec4(0.0);
-+    if (q.x >= 0.0 && q.y >= 0.0 && q.x <= 1.0 && q.y <= 1.0) {
-+      vec4 F = texture(uInfo, q);
-+      if (F.a > 0.5 && abs(F.g / F.a - ch) > 0.02 && F.r / F.a > gOrd) return vec4(0.0);
++    vec4 R = vec4(0.0);
++    if (wq.x >= gTW.x && wq.y >= gTW.y && wq.x <= gTW.z && wq.y <= gTW.w) {
++      // (one in front covers it here: none)
++      vec4 F = q.x >= 0.0 && q.y >= 0.0 && q.x <= 1.0 && q.y <= 1.0 ? texture(uInfo, q) : vec4(0.0);
++      if (!(F.a > 0.5 && abs(F.g / F.a - ch) > 0.02 && F.r / F.a > gOrd)) R = texture(uCWide, gTA.xy + wq * gTA.zw);
 +    }
-+    return texture(uCWide, uTileA[k].xy + wq * uTileA[k].zw);
++    return R;
 +  }
 +  return uWideOn > 0.5 ? texture(uWide, wq) : texture(uInfo, q);
 +}
 +// (uBodyArm) this character's body drawn at q, whatever is over it (its own tile in uCBody): how much
 +float bodyUnder(vec2 q, float ch) {
 +  vec2 wq = 0.5 + (q - 0.5) * uWideS;
-+  int k = clamp(int(floor(ch * 16.0 + 0.5)) - 1, 0, 7);
-+  vec4 T = uTileW[k];
-+  if (wq.x < T.x || wq.y < T.y || wq.x > T.z || wq.y > T.w) return 0.0;
-+  return texture(uCBody, uTileA[k].xy + wq * uTileA[k].zw).a;
++  return wq.x < gTW.x || wq.y < gTW.y || wq.x > gTW.z || wq.y > gTW.w ? 0.0 : texture(uCBody, gTA.xy + wq * gTA.zw).a;
 +}
 +// where the edge field is for q (the screen's uv), for this pixel's character
 +vec2 fieldUv(vec2 q) {
@@ -3621,6 +3663,7 @@ index 0000000..b95ad1a
 +  vec2 m = vec2(R, R) * uPx;
 +  if (vUv.x < NX.x - m.x || vUv.x > NX.y + m.x || vUv.y < NY.x - m.y || vUv.y > NY.y + m.y) return 1.0;
 +  if (texture(uNeckM, vUv).r > 0.5) return 0.0;
++  if (col.r - col.b <= 0.06) return 1.0;   // not skin (a shirt's collar: the neck's edge, mixed with it, read as alike)
 +  float d = 1.0;
 +  for (int j = 0; j < 7; j++) {
 +    float an = 3.14159265 * float(j) / 6.0;
@@ -3634,7 +3677,11 @@ index 0000000..b95ad1a
 +        float tm = 0.5 * (t0 + t1);
 +        if (texture(uNeckM, vUv + ray * tm).r > 0.5) t1 = tm; else t0 = tm;
 +      }
-+      vec4 A = texture(uBase, vUv + ray * t0), B = texture(uBase, vUv + ray * min(t1 + 0.06, 1.0));
++      // (met only where the neck goes on to the point its colour is read at: past a thin tip of it the colour was the
++      // shirt's again, taken for the neck's skin going on: dashes in the collar's band, 7 ways out from the tip, 2026-12-18)
++      float tb = min(t1 + 0.06, 1.0);
++      if (texture(uNeckM, vUv + ray * tb).r <= 0.5) break;
++      vec4 A = texture(uBase, vUv + ray * t0), B = texture(uBase, vUv + ray * tb);
 +      if (differ(A.rgb / max(A.a, 0.002), col) < 0.5 && differ(B.rgb / max(B.a, 0.002), col) < 0.5) d = min(d, t1);
 +      break;
 +    }
@@ -3726,7 +3773,7 @@ index 0000000..b95ad1a
 +  vec3 why = vec3(0.0); float eWhy = 0.0, preE = 0.0, keepV = 1.0;
 +  float on = 1.0, side = 0.0, eshade = 0.0, hairK = 1.0;
 +  if (id >= 0 && id < 8) { int k = id;   // (by its number: a loop over the 8 copied the code 8 times, slow to compile)
-+    gDir = uDirs[k]; gKey = uKeys[k]; on = uOn[k]; gK = k;
++    gDir = uDirs[k]; gKey = uKeys[k]; on = uOn[k]; gK = k; gTW = uTileW[k]; gTA = uTileA[k];
 +#ifndef PARTS_LITE
 +    float lay = layerOf(me.b);
 +    // where the half-transparent edges of two layers overlap, their b mixed reads a layer between them (the hair over
@@ -3765,6 +3812,7 @@ index 0000000..b95ad1a
 +        band = max(smoothstep(0.25, 0.55, SM.a),
 +                   uBothR[k] * uBothLitK * smoothstep(0.25 - 0.25 * uBothLitSoft, 0.55 + 0.35 * uBothLitSoft, SM.b));
 +      eshade = uEdgeK[k] * max(band, uNapeBand > 0.5 ? SM.g : 0.0);
++#ifndef PARTS_LIT
 +    } else if (uEdgeK[k] > 0.001 && abs(layE - 2.0) > 0.5) {
 +      // the nearest outline of this layer of this character within uEdgeShadeW px, all around (12 rays): how near it is
 +      // (on each ray the share of it out of the layer, ~ 1 - distance / width; the most of the rays) and which way it
@@ -3832,7 +3880,13 @@ index 0000000..b95ad1a
 +            gLitHit = mix(HL.x > 0.0 ? HL.x : 2.0, HL.y > 0.0 ? HL.y : 2.0, HL.z);
 +          } else gLitHit = 2.0;
 +        } else { sumW = 0.0;
++#if defined(PARTS_ROWS)
++        for (int r = 0; r <= 0; r++) {
++#elif defined(PARTS_RAYS)
++        for (int r = -2; r <= 2 + uZero; r++) {
++#else
 +        for (int r = -2; r <= 2; r++) {
++#endif
 +          if (uEPass > 2.5 && r != 0) continue;            // (uEPass 3) this pixel's own row only
 +          vec2 st = vUv + vec2(0.0, uPx.y * uEdgeShadeW * 0.1 * float(r));
 +          // (uArmSide, uHandHair) not a row starting on the other arm or the hand drawn over this one (its own)
@@ -3853,13 +3907,16 @@ index 0000000..b95ad1a
 +            }
 +          }
 +          if (!got) {
-+            H = rayHit(st, ray, me.g, layE);
-+            // the outline toward the light as near or nearer: this pixel on the lit half of a part narrower than the
-+            // band (a forearm by the gap between it and the body: shaded all across, on its lit side too)
-+            if (H.x > 0.0 || r == 0) {
-+              gLitRay = true; vec3 HL = rayHit(st, -ray, me.g, layE); gLitRay = false;
-+              hitL = mix(HL.x > 0.0 ? HL.x : 2.0, HL.y > 0.0 ? HL.y : 2.0, HL.z);
++            // (-ray) the outline toward the light as near or nearer: this pixel on the lit half of a part narrower than
++            // the band (a forearm by the gap between it and the body: shaded all across, on its lit side too)
++            // (both ways from one place in the code: each call is a copy of all of rayHit to Direct3D's compiler)
++            for (int w = 0; w < 2; w++) {
++              if (w == 1 && !(H.x > 0.0 || r == 0)) break;
++              gLitRay = w == 1;
++              vec3 X = rayHit(st, w == 0 ? ray : -ray, me.g, layE);
++              if (w == 0) H = X; else hitL = mix(X.x > 0.0 ? X.x : 2.0, X.y > 0.0 ? X.y : 2.0, X.z);
 +            }
++            gLitRay = false;
 +          }
 +          // (uEPass 3) kept: the hits, the layer (z: + 4 x it) and the figure (w: hitL + 2 + 8 x it)
 +          if (uEPass > 2.5) { o = vec4(H.xy, H.z + 4.0 * layE, hitL + 2.0 + 8.0 * (float(k) + 8.0 * gSide)); return; }
@@ -3966,6 +4023,7 @@ index 0000000..b95ad1a
 +      if (rowE >= 0.0) why = vec3(why.xy * away, fvE) * chin;
 +      else why = (uEdgeSide > 1.5 ? vec3(0.0, 0.0, eRaw) : vec3(eRaw, 0.0, 0.0));
 +      why.z = max(why.z, max(napeE, napeS));             // (the back hair by the neck: green as the true distance)
++#endif
 +    }
 +    if (uSideK[k] > 0.001) {
 +      float d = dot((vUv - uSideB[k]) / uPx, uSideN[k]);
@@ -4010,7 +4068,7 @@ index 0000000..b95ad1a
 +    if (preE > 0.02 && keepV < 0.98) c = mix(c, vec3(0.55, 0.27, 0.0), clamp(preE * (1.0 - keepV), 0.0, 1.0));
 +    o = vec4(c * a, a); return;
 +  }
-+  if (on < 0.5) { o = vec4(1.0); return; }
++  if (on < 0.5) { o = vec4(uSideLit > 0.0 ? mix(vec3(1.0), mix(uLight, uMulShadow, uAmb), a) : vec3(1.0), 1.0); return; }
 +  vec4 B = texture(uBase, vUv);
 +  vec3 col = B.rgb / max(B.a, 0.002);
 +  // the casters along the way toward the light: a thin line (a lash, a hatching, the tip of a strand) does not cast
@@ -4059,12 +4117,17 @@ index 0000000..b95ad1a
 +    edge = uEdge * edge / 3.0;
 +  }
 +#endif
-+  float sd = max(max(max(max(max(occ, form), edge) * (1.0 - p), uAmb), side), eshade * hairK);
++  // (sideLight) a figure brought to the shadow colour (uAmb) with the edge shade's bands left in the light: none of the
++  // shadow colours there (the part's, the stage's, the artist's deepened), no edge shade. FS_MUL's stage colour is in
++  // here then (uMulShadow; that pass left out), by the same band
++  float sl = uSideLit > 0.0 ? clamp(eshade * uSideLit, 0.0, 1.0) : 0.0;
++  float sd = max(max(max(max(max(occ, form), edge) * (1.0 - p), uAmb), side), uSideLit > 0.0 ? 0.0 : eshade * hairK) * (1.0 - sl);
 +  // the artist's shadows on the part's side away from the light: deeper (by their own colour again)
 +  float away = p > 0.004 ? smoothstep(0.05, 0.7, -dot(P.gb / p * 2.0 - 1.0, gDir)) : 0.0;
 +  // the artist's shadows deeper by uDeepen (darker scenes, the strong light), in the scene's hue
-+  vec3 f = mix(light, sh, sd) * mix(vec3(1.0), tone * uShadeHue, p * max(uDeepen, uPaintSide * away));
++  vec3 f = mix(light, sh, sd) * mix(vec3(1.0), tone * uShadeHue, p * max(uDeepen, uPaintSide * away) * (1.0 - sl));
 +  o = vec4(mix(vec3(1.0), f, a), 1.0);
++  if (uSideLit > 0.0) o.rgb *= mix(vec3(1.0), mix(uLight, uMulShadow, uAmb * (1.0 - sl)), a);
 +}`;
 +
 +// screen: the key rim on the side of the light (per character with the parts: its own light's direction, brighter
@@ -4075,6 +4138,25 @@ index 0000000..b95ad1a
 +// (#ifndef PARTS_LITE): the colours alone, the same pixels where those are off. The whole of FS_PARTS is sized by its
 +// heaviest way (the registers for the rays), its colours alone slow on the GPU too (2026-12-09)
 +const FS_PARTS_LITE = FS_PARTS.replace("#version 300 es", "#version 300 es\n#define PARTS_LITE 1");
++// (2026-12-18) FS_PARTS by pass, each with what its pass does not do left out of its text: the rows (uEPass 3), the rays
++// (1) and the light with the edge shade done (2, also 0 without one, and the lab's uWhy). As one program Direct3D 11's
++// compiler took some ten minutes on it (each call of a function a copy of it, all the passes' code in all of it), in
++// three at the same time some 80 s; Vulkan under one. The same pixels. The whole FS_PARTS only for the trials
++// (edgeRows off, edgeFlat, form, edge: _partsWhole), made when first used
++const passOf = (name, fixed) => {
++  let t = FS_PARTS.replace("#version 300 es", `#version 300 es\n#define ${name} 1`);
++  if (name === "PARTS_RAYS") t = t.replace("uniform float uEPass;", "uniform int uZero;   // (never set: 0)\nuniform float uEPass;");
++  for (const [k, v] of Object.entries(fixed)) {
++    const re = new RegExp(`uniform\\s+float\\s+${k}\\s*;`);
++    if (!re.test(t)) throw new Error(`lighting: no uniform ${k}`);
++    t = t.replace(re, `const float ${k} = ${v.toFixed(1)};`);
++  }
++  return t;
++};
++const NO_TRIALS = { uForm: 0, uEdge: 0, uFlatOn: 0 };
++const FS_PARTS_ROWS = passOf("PARTS_ROWS", { ...NO_TRIALS, uEPass: 3, uWhy: 0, uRowOn: 0 });
++const FS_PARTS_RAYS = passOf("PARTS_RAYS", { ...NO_TRIALS, uEPass: 1, uWhy: 0, uRowOn: 1 });
++const FS_PARTS_LIT = passOf("PARTS_LIT", { ...NO_TRIALS, uEPass: 2, uRowOn: 0 });
 +
 +const FS_RIM = HEAD + `
 +uniform vec3 uRimColor; uniform float uRim; uniform float uRimW; uniform float uBack; uniform float uBackW;
@@ -4518,6 +4600,9 @@ index 0000000..b95ad1a
 +           rim: Array.isArray(l.rim) ? l.rim : [1, 1, 1], amt: Number.isFinite(l.amt) ? l.amt : 0.35 };
 +};
 +
++// (sideLight) from this much of `amb` on (the stage editor offers it from the same)
++export const SIDE_LIGHT_AMB = 0.5;
++
 +// the light of a stage from the rules: its own entry over its preset over the default; `category` the game's
 +// category of the stage (its volume profile name without adv_bkg_posteffect_ and _001), `read` the background read.
 +// Exported for the tests.
@@ -4549,7 +4634,7 @@ index 0000000..b95ad1a
 +           // skylight, the ceiling's lights: kind "dir", the default) the same for all. `local` between the two
 +           local: Number.isFinite(p.local) && (p.local > 0 || (own && Number.isFinite(own.local))) ? p.local
 +                : p.kind === "point" ? 1 : 0,
-+           side: Number.isFinite(p.side) ? p.side : 0, edgeShade: p.edgeShade || 0, edgeShadeW: p.edgeShadeW || 0.07, edgeShadeSide: [1, 2, 3].includes(+p.edgeShadeSide) ? +p.edgeShadeSide : 0, edgeBoth: !!p.edgeBoth, lights: (Array.isArray(p.lights) ? p.lights : []).slice(0, 2).map(otherLight),
++           side: Number.isFinite(p.side) ? p.side : 0, edgeShade: p.edgeShade || 0, edgeShadeW: p.edgeShadeW || 0.07, edgeShadeSide: [1, 2, 3].includes(+p.edgeShadeSide) ? +p.edgeShadeSide : 0, edgeBoth: !!p.edgeBoth, sideLight: p.sideLight === "both" ? 2 : p.sideLight === "one" ? 1 : 0, sideLightK: Number.isFinite(p.sideLightK) ? clamp(p.sideLightK, 0, 1) : 1, sideLightW: Number.isFinite(p.sideLightW) ? clamp(p.sideLightW, 0.1, 2) : 1, lights: (Array.isArray(p.lights) ? p.lights : []).slice(0, 2).map(otherLight),
 +           env: envOf(read),
 +           back: !!p.back, src: Array.isArray(p.src) ? p.src : read ? read.src : [0.5, 0.75], strong: p.strong || "auto",
 +           strength: Number.isFinite(p.strength) ? p.strength : 1 };
@@ -4657,7 +4742,7 @@ index 0000000..b95ad1a
 +
 +  // local fork (the parts editor, docs/parts-editor.md): parts, the hand-made layers (app/parts-manual.json;
 +  // lighting-parts.js setOverrides)
-+  configure({ mode, rules, moment, style, depth, side, why, parts, order, size, nape, hair, hairLight, whole, both, bothW, bothTilt, bothSide, armTone, bothLitK, bothLitSoft, sideBoth, sideBothK, cloth, clothLight, lean, edgeHalf, direct, depthUsed, edgeFlat, edgeRows, drawPlan, drawPlanCode, armToneHue, armSides, handOverHair, propOverHair, bodyTone, propTone, partsLite, compileAsync, rigAhead, shareShaders, neckFirstFrame, neckByLayer, sheerParts, armOverFar, armOverSeen, overLitSkip, thinArm, armTopEdge, bodyArmEdge, ears, setModels } = {}) {
++  configure({ mode, rules, moment, style, depth, side, why, parts, order, size, nape, hair, hairLight, whole, both, bothW, bothTilt, bothSide, armTone, bothLitK, bothLitSoft, sideBoth, sideBothK, cloth, clothLight, lean, edgeHalf, direct, depthUsed, edgeFlat, edgeRows, drawPlan, drawPlanCode, armToneHue, armSides, handOverHair, propOverHair, bodyTone, propTone, faceTone, partsLite, compileAsync, rigAhead, shareShaders, neckFirstFrame, neckByLayer, sheerParts, armOverFar, armOverSeen, overLitSkip, thinArm, armTopEdge, bodyArmEdge, ears, setModels } = {}) {
 +    // (local fork, 2026-12-10) setModels: the names of the models whose parts are set by hand, or null (all): the
 +    // others get no side shade, edge shade (nor its nape and hair edge) and no hand-set hair shade colour, the
 +    // background's light and shadow colours, rim and bounce as before (docs/languages-and-updates.md 8.3)
@@ -4684,6 +4769,7 @@ index 0000000..b95ad1a
 +    if (armToneHue !== undefined) { this.parts.armToneHue = !!armToneHue; this.cur = null; }
 +    if (bodyTone !== undefined) { this.parts.bodyTone = !!bodyTone; this.cur = null; }
 +    if (propTone !== undefined) { this.parts.propTone = !!propTone; this.cur = null; }
++    if (faceTone !== undefined) { this.parts.faceTone = faceTone === "skin" || faceTone === "model" ? faceTone : false; this.cur = null; }
 +    if (compileAsync !== undefined) this.compileAsync = !!compileAsync;
 +    if (neckFirstFrame !== undefined) this.neckFirstFrame = !!neckFirstFrame;
 +    if (neckByLayer !== undefined) this.neckByLayer = !!neckByLayer;
@@ -4767,7 +4853,7 @@ index 0000000..b95ad1a
 +    // (UnityProgram.share) the programs of the context, kept for its sessions (made outside their tracking)
 +    const H = UnityProgram.share ? sharedOf(this.gl) : this;
 +    if (H !== this && H.progs) { this.progs = H.progs; this.vao = this.gl.createVertexArray(); return true; }
-+    const gl = this.gl, list = { down: FS_DOWN, mul: FS_MUL, parts: FS_PARTS, partsLite: FS_PARTS_LITE, lift: FS_LIFT, rim: FS_RIM, rays: FS_RAYS, raysAdd: FS_RAYS_ADD,
++    const gl = this.gl, list = { down: FS_DOWN, mul: FS_MUL, partsRows: FS_PARTS_ROWS, partsRays: FS_PARTS_RAYS, partsLit: FS_PARTS_LIT, partsLite: FS_PARTS_LITE, lift: FS_LIFT, rim: FS_RIM, rays: FS_RAYS, raysAdd: FS_RAYS_ADD,
 +                                 glowPick: FS_GLOW_PICK, blur: FS_BLUR, eBlur: FS_EBLUR, glowAdd: FS_GLOW_ADD, edgeSeed: FS_EDGE_SEED,
 +                                 edgeJfa: FS_EDGE_JFA, flat: FS_FLAT, flatMax: FS_FLAT_MAX };
 +    const ext = this.compileAsync && !sync ? gl.getExtension("KHR_parallel_shader_compile") : null;
@@ -4930,7 +5016,7 @@ index 0000000..b95ad1a
 +                deepen: 0, rim: [1, 1, 1], rimAmt: 0, form: 0, normRim: 0, edge: 0, edgeW: 0.03, edgeStep: 12, edgeDeep: 0.3, edgeSlope: 0, slope: 5, paintSide: 0,
 +                rimW: 0.004, back: 0, rays: 0, strong: 0, dir: S ? S.dir : [0, 1], src: S ? S.src : [0.5, 0.75],
 +                bounce: 0, bounceW: 0.003, envL: [0, 0, 0], envR: [0, 0, 0], envT: [0, 0, 0], envB: [0, 0, 0],
-+                glow: 0, glowChar: 0, glowT: 0.75, local: 0, side: 0, edgeShade: 0, edgeShadeW: 0.07, edgeShadeSide: 0, edgeBoth: 0,
++                glow: 0, glowChar: 0, glowT: 0.75, local: 0, side: 0, edgeShade: 0, edgeShadeW: 0.07, edgeShadeSide: 0, edgeBoth: 0, sideLit: 0, sideLitBoth: 0, sideLitK: 1,
 +                x0rim: [1, 1, 1], x0amt: 0, x0dir: [0, 1], x0src: [0.5, 0.5], x0point: 0,
 +                x1rim: [1, 1, 1], x1amt: 0, x1dir: [0, 1], x1src: [0.5, 0.5], x1point: 0 };
 +    if (!mode || !S) return z;
@@ -4954,6 +5040,9 @@ index 0000000..b95ad1a
 +    const sl = 0.299 * S.shadow[0] + 0.587 * S.shadow[1] + 0.114 * S.shadow[2];
 +    const shade = clamp(Math.max(S.shade || 0, (0.8 - sl) / 0.4) + PLUS.shade * P, 0, 1) * k;
 +    const tint = k * pl(PLUS.tint), pos = (c) => c.map((v) => Math.max(v, 0.05));
++    // (sideLight) a stage's own: the edge shade's bands lit, only where it brings the figures well to the shadow colour;
++    // sideLightK how much of the shadow colour it takes away (1 all), sideLightW its width, of the edge shade's
++    const lit = this.sideOn && S.sideLight && S.amb >= SIDE_LIGHT_AMB ? S.sideLight : 0;
 +    const X = (i) => S.lights[i] || null, xa = (i) => (X(i) ? X(i).amt * k * pl(PLUS.extra) : 0);
 +    return { on: 1, light: pos(mixv([1, 1, 1], S.light, tint)), shadow: pos(mixv([1, 1, 1], S.shadow, tint)), shadeHue,
 +             cast: S.cast * (1 + strong * (STRONG.cast - 1)),
@@ -4970,8 +5059,8 @@ index 0000000..b95ad1a
 +             glow: (S.glow + back * STRONG.glow) * k * pl(PLUS.glow),
 +             glowChar: (S.glowChar + strong * STRONG.glowChar) * k * pl(PLUS.glow), glowT: S.glowT,
 +             local: S.local, side: this.sideOn ? S.side * k * pl(PLUS.side) : 0,
-+             edgeShade: this.sideOn ? S.edgeShade * k * pl(PLUS.side) : 0, edgeShadeW: S.edgeShadeW * (this.both || S.edgeBoth ? this.bothW : 1), edgeShadeSide: [1, 2, 3].includes(+S.edgeShadeSide) ? +S.edgeShadeSide : 0,
-+             edgeBoth: this.both || S.edgeBoth ? 1 : 0,
++             edgeShade: this.sideOn ? S.edgeShade * k * pl(PLUS.side) : 0, edgeShadeW: S.edgeShadeW * ((lit ? lit === 2 : this.both || S.edgeBoth) ? this.bothW : 1) * (lit ? S.sideLightW : 1), edgeShadeSide: [1, 2, 3].includes(+S.edgeShadeSide) ? +S.edgeShadeSide : 0,
++             edgeBoth: this.both || S.edgeBoth ? 1 : 0, sideLit: lit ? 1 : 0, sideLitBoth: lit === 2 ? 1 : 0, sideLitK: S.sideLightK,
 +             x0rim: X(0) ? X(0).rim : [1, 1, 1], x0amt: xa(0), x0dir: X(0) ? X(0).dir : [0, 1],
 +             x0src: X(0) ? X(0).src : [0.5, 0.5], x0point: X(0) ? X(0).point : 0,
 +             x1rim: X(1) ? X(1).rim : [1, 1, 1], x1amt: xa(1), x1dir: X(1) ? X(1).dir : [0, 1],
@@ -4981,9 +5070,12 @@ index 0000000..b95ad1a
 +  // eases the values toward their targets (a time constant of 0.6 s; a new session's first frame takes them at once)
 +  // the edge shade on both sides now: the switch (setLighting both) or the stage's own (its edgeBoth: play.js gives it to
 +  // the stages without the side shade), eased with the other values (on past half way)
-+  _both() { return this.both || !!(this.cur && this.cur.edgeBoth > 0.5); }
++  _both() { const l = this._sideLit(); return l ? l === 2 : this.both || !!(this.cur && this.cur.edgeBoth > 0.5); }
++  // (sideLight) the bands lit now: 0 no, 1 the light's side, 2 both (from half of the easing on: the shade fades out
++  // before it, the light in after it)
++  _sideLit() { const c = this.cur; return c && c.edgeShade > 0.001 && c.sideLit > 0.5 ? (c.sideLitBoth > 0.5 ? 2 : 1) : 0; }
 +  // (sideBoth) the one-side edge shade turning into both sides'; _split: either (the two passes)
-+  _blend() { return this.sideBoth && !this._both() && !!this.cur && this.cur.edgeShade > 0.001; }
++  _blend() { return this.sideBoth && !this._sideLit() && !this._both() && !!this.cur && this.cur.edgeShade > 0.001; }
 +  _split() { return this._both() || this._blend(); }
 +
 +  _ease(T) {
@@ -5015,6 +5107,15 @@ index 0000000..b95ad1a
 +      };
 +      tick();
 +    });
++  }
++
++  // the whole FS_PARTS (the trials only: see passOf), made when first asked for: the page waits for it
++  _partsWhole() {
++    if (!this.progs.parts) {
++      const make = () => this._finish(this._start(FS_PARTS, "parts"));
++      this.progs.parts = UnityProgram.share ? untracked(this.gl, make) : make();
++    }
++    return this.progs.parts;
 +  }
 +
 +  // per frame, before the characters are drawn: the read and the values. False: nothing to do this frame.
@@ -5241,6 +5342,7 @@ index 0000000..b95ad1a
 +    // (both) the two passes' directions and widths (FS_PARTS uBothW), this.bothU
 +    const bdA = new Float32Array(16), bdB = new Float32Array(16), bwA = new Float32Array(8).fill(1), bwB = new Float32Array(8).fill(1);
 +    const both = this._both(), blend = this._blend(), br = new Float32Array(8).fill(1), bm = new Float32Array(8).fill(1);
++    const sideLit = this._sideLit();
 +    let litAny = false;
 +    for (let k = 0; k < 8; k++) {
 +      const d = V ? V.chars[k] : null, L = d ? this.chars.get(d) : null;
@@ -5250,7 +5352,7 @@ index 0000000..b95ad1a
 +      hl[k] = d && V.hairL ? V.hairL.get(d) || 0 : 0;
 +      const dir = L ? L.dir : c.dir;
 +      dirs[k * 2] = dir[0]; dirs[k * 2 + 1] = dir[1];
-+      if (both || blend) {
++      if (both || blend || sideLit) {
 +        const ax = Math.abs(dir[0]), H = L || this;
 +        if (ax > BOTH_FLIP) H.bothNow = dir[0] < 0 ? -1 : 1;
 +        else if (!H.bothNow) H.bothNow = this.bothSide;
@@ -5258,6 +5360,8 @@ index 0000000..b95ad1a
 +        bdA[k * 2] = ex / n; bdA[k * 2 + 1] = dir[1] / n; bdB[k * 2] = -ex / n; bdB[k * 2 + 1] = dir[1] / n;
 +        const a = this.bothTilt * (BOTH_TILT_MIN + (1 - BOTH_TILT_MIN) * clamp((ax - 0.1) / 0.6, 0, 1));
 +        bwA[k] = 1 + a; bwB[k] = 1 - a;
++        // (sideLight) the bands mirrored: the one side's on the light's side, of both the wide one
++        if (sideLit) { bdA[k * 2] = -ex / n; bdB[k * 2] = ex / n; if (sideLit === 1) bwA[k] = 1; }
 +        if (blend) {
 +          // (sideBoth) from the side (f 1) the one side's band as before; straight above or below (f 0) the both sides'
 +          // shape (its widths of bothW: not in c.edgeShadeW here) at sideBothK; the lit side's of the far side's
@@ -5290,11 +5394,11 @@ index 0000000..b95ad1a
 +        else if (L.box.w > 0) { mx[k * 2] = L.box.mid; mx[k * 2 + 1] = MID_NECK_W * L.box.w; }
 +        if (c.edgeShade > 0.001 && !flat) {
 +          const f = clamp((Math.abs(dir[0]) - 0.25) / 0.45, 0, 1);
-+          ek[k] = clamp(c.edgeShade, 0, 1) * (both ? Math.max(BOTH_MIN_K, f) : blend ? this.sideBothK + (1 - this.sideBothK) * f : f);
++          ek[k] = sideLit ? 1 : (1 - 2 * Math.min(c.sideLit || 0, 0.5)) * clamp(c.edgeShade, 0, 1) * (both ? Math.max(BOTH_MIN_K, f) : blend ? this.sideBothK + (1 - this.sideBothK) * f : f);
 +        }
 +      }
 +    }
-+    this.bothU = both || blend ? { a: { "uDirs[0]": { v2: bdA }, "uBothW[0]": { v1: bwA } }, b: { "uDirs[0]": { v2: bdB }, "uBothW[0]": { v1: bwB } }, lit: litAny } : null;
++    this.bothU = both || blend || sideLit ? { a: { ...(sideLit ? { uDir: [-c.dir[0], c.dir[1]] } : {}), "uDirs[0]": { v2: bdA }, "uBothW[0]": { v1: bwA } }, b: { "uDirs[0]": { v2: bdB }, "uBothW[0]": { v1: bwB } }, lit: litAny && sideLit !== 1 } : null;
 +    return { "uBothW[0]": { v1: new Float32Array(8).fill(1) }, "uBothR[0]": { v1: br }, "uBothM[0]": { v1: bm }, "uDirs[0]": { v2: dirs }, "uKeys[0]": { v1: keys }, "uOn[0]": { v1: ons }, "uXDirs[0]": { v2: xd },
 +             "uXKeys[0]": { v1: xk }, "uSideB[0]": { v2: sb }, "uSideN[0]": { v2: sn }, "uSideY[0]": { v1: sy },
 +             "uSideK[0]": { v1: sk }, "uEdgeK[0]": { v1: ek },
@@ -5357,7 +5461,7 @@ index 0000000..b95ad1a
 +                      uCharOn: V.cwide ? 1 : 0, "uTileW[0]": { v4: V.tileW || new Float32Array(32) },
 +                      "uTileA[0]": { v4: V.tileA || new Float32Array(32) },
 +                      uFieldSize: V.cwide ? [V.cwide.width, V.cwide.height] : V.wide ? [V.wide.width, V.wide.height] : [1, 1],
-+                      uNeckOn: neck ? 1 : 0, uNape: this.nape, uNapeBand: this._split() ? 1 : 0, uBothPass: 0, uFlatOn: 0, uFlatB: 1, uRowOn: 0, uRowSize: [1, 1], uArmSide: this.armSides ? 1 : 0, uOthFar: this.armOverFar ? 1 : 0, uOthSeen: this.armOverSeen ? 1 : 0, uOthLit: this.overLitSkip ? 1 : 0, uThinArm: this.thinArm, uArmTop: this.armTopEdge ? 1 : 0, uBodyArm: this.bodyArmEdge && V.cbody ? 1 : 0, uHandHair: (this.handOverHair ? 1 : 0) + (this.propOverHair ? 2 : 0), uBothLitK: this.bothLitK, uBothLitSoft: this.bothLitSoft, uEdgeHair: this.hair, uHairLight: this.hairLight, uEdgeCloth: this.cloth, uClothLight: this.clothLight, ...cu };
++                      uNeckOn: neck ? 1 : 0, uNape: this._sideLit() ? 0 : this.nape, uNapeBand: this._split() ? 1 : 0, uBothPass: 0, uFlatOn: 0, uFlatB: 1, uRowOn: 0, uRowSize: [1, 1], uArmSide: this.armSides ? 1 : 0, uOthFar: this.armOverFar ? 1 : 0, uOthSeen: this.armOverSeen ? 1 : 0, uOthLit: this.overLitSkip ? 1 : 0, uThinArm: this.thinArm, uArmTop: this.armTopEdge ? 1 : 0, uBodyArm: this.bodyArmEdge && V.cbody ? 1 : 0, uHandHair: (this.handOverHair ? 1 : 0) + (this.propOverHair ? 2 : 0), uBothLitK: this.bothLitK, uBothLitSoft: this.bothLitSoft, uEdgeHair: this.hair, uHairLight: this.hairLight, uEdgeCloth: this.cloth, uClothLight: this.clothLight, ...cu };
 +    const pt = V && [["uInfo", V.info], ["uTone", V.tone], ["uPaint", V.paint], ["uBase", V.base], ["uNorm", V.depth],
 +                     ["uSoft", c.edge > 0.001 ? this._soft(R, V.info) : V.info], ["uWide", V.wide || V.info],
 +                     ["uField", field || V.info], ["uNeckM", neck || V.info], ["uCWide", V.cwide || V.info], ["uCBody", V.cbody || V.cwide || V.info]];
@@ -5367,6 +5471,7 @@ index 0000000..b95ad1a
 +    const flat = flatB ? [this._flat(V.cwide, 0, flatB, "FlatT"), this._flat(V.info, 1, flatB, "FlatI")] : null;
 +    if (pt) pt.push(["uFlatT", flat ? flat[0] : V.info], ["uFlatI", flat ? flat[1] : V.info], ["uRows", V.info]);
 +    const ptR = (T) => pt.map(([n, t]) => [n, n === "uRows" && T ? T : t]);
++    const whole = c.form > 0.001 || c.edge > 0.001 || !!flat;   // (the trials: passOf's programs are without them)
 +    // the edge shade on its own, smoothed by EDGE_SMOOTH of its width (FS_PARTS uEPass)
 +    let eSm = null;
 +    if (V && c.edgeShade > 0.001) {
@@ -5382,12 +5487,12 @@ index 0000000..b95ad1a
 +      const rowsT = this.edgeRows && rows ? this._rowsTarget(eT.width, eT.height) : null;
 +      const ru = rowsT ? { uRowOn: 1, uRowSize: [rowsT.width, rowsT.height] } : {};
 +      const side = (u) => {
-+        if (rowsT) this._pass(this.progs.parts, rowsT, { ...pu, ...u, uEPass: 3, uWhy: 0, uFlatOn: 0 }, [...pt, ["uESm", V.info], ["uERaw", V.info]], null);
-+        this._pass(this.progs.parts, eT, { ...pu, ...u, uEPass: 1, uWhy: 0, ...fu, ...ru }, [...ptR(rowsT), ["uESm", V.info], ["uERaw", V.info]],
++        if (rowsT) this._pass(whole ? this._partsWhole() : this.progs.partsRows, rowsT, { ...pu, ...u, uEPass: 3, uWhy: 0, uFlatOn: 0 }, [...pt, ["uESm", V.info], ["uERaw", V.info]], null);
++        this._pass(whole || !rowsT ? this._partsWhole() : this.progs.partsRays, eT, { ...pu, ...u, uEPass: 1, uWhy: 0, ...fu, ...ru }, [...ptR(rowsT), ["uESm", V.info], ["uERaw", V.info]],
 +                   u.uBothPass > 1.5 ? "max" : null);
 +      };
 +      side({ ...(BU ? BU.a : {}), uBothPass: 1 });
-+      if (BU && BU.lit) side({ uDir: [-c.dir[0], c.dir[1]], ...BU.b, uBothPass: 2 });   // (sideBoth: none lit, no pass)
++      if (BU && BU.lit) side({ uDir: [this._sideLit() ? c.dir[0] : -c.dir[0], c.dir[1]], ...BU.b, uBothPass: 2 });   // (sideBoth: none lit, no pass)
 +      eSm = this._eSmooth(eT, V.info, EDGE_SMOOTH * bw * (half ? 0.5 : 1));   // (its px: the target's)
 +    }
 +    // (the lab, why) the figures drawn over in grey and the rules' colours, nothing else on them
@@ -5396,14 +5501,16 @@ index 0000000..b95ad1a
 +    const out = data ? this._target("WhyData", R.size.w, R.size.h) : target;
 +    if (data) { out.bind(); gl.disable(gl.SCISSOR_TEST); gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT); }
 +    // (partsLite) nothing of FS_PARTS but the colours this frame: its small program (the same pixels)
++    // (sideLight) its strength: none without the parts and their edge shade (FS_MUL then as ever)
++    const sideLit = V && eSm && !why && this._sideLit() ? Math.max(clamp(2 * c.sideLit - 1, 0, 1) * c.sideLitK, 0.001) : 0;
 +    const lite = this.partsLite && !eSm && !why && c.edgeShade <= 0.001 && c.side <= 0.001 && c.form <= 0.001 && c.edge <= 0.001
 +      && h * c.cast * sk < 0.5;
-+    if (V) this._pass(lite ? this.progs.partsLite : this.progs.parts, out, { ...pu, uEPass: eSm ? 2 : 0, uWhy: why ? (data ? 2 : 1) : 0,
++    if (V) this._pass(lite ? this.progs.partsLite : whole ? this._partsWhole() : this.progs.partsLit, out, { ...pu, uSideLit: sideLit, uMulShadow: c.shadow, uEPass: eSm ? 2 : 0, uWhy: why ? (data ? 2 : 1) : 0,
 +                                               uEHalf: eSm && this.edgeHalf ? 1 : 0, uESize: eSm ? [eSm.width, eSm.height] : [1, 1] },
 +                      [...pt, ["uESm", eSm || V.info], ["uERaw", why ? this.rt.EShade : V.info]],
 +                      data ? null : why ? [gl.ONE, gl.ONE_MINUS_SRC_ALPHA] : [gl.DST_COLOR, gl.ZERO]);
 +    if (why) return;
-+    else {
++    else if (!sideLit) {
 +      const soft = this._soft(R, mask);
 +      this._pass(this.progs.mul, target, { uPx: px, uDir: c.dir, uLight: c.light, uShadow: c.shadow, uAmb: c.amb,
 +                                           uBand: V && !this.bandAll ? 0 : h * c.band * sk, uSoftness: c.soft, uIds: V && !this.bandAll ? 1 : 0,

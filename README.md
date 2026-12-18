@@ -4,7 +4,8 @@ BanG Dream! Our Notes のストーリーを、自分の PC で読み返すため
 
 ## このリポジトリにあるもの・ないもの
 
-- **あるもの**：ソフトの配布ファイル（Releases の zip と、署名した一覧 `.manifest.json`）、設定の配布ファイル、プレイヤーの変更点のソース（`patches/`）
+- **あるもの**：ソフトの配布ファイル（Releases の zip と、署名した一覧 `.manifest.json`）、プレイヤーの変更点のソース（`patches/`）
+- **別のリポジトリにあるもの**：設定（キャラの部品の分類・背景の光）の配布ファイル → [YoreYore33/local-story-player-settings](https://github.com/YoreYore33/local-story-player-settings/releases)。ソフトの「アプリ更新」の画面から取得できるので、ふつうは開かなくて大丈夫です
 - **ないもの**：ゲームのデータ（モデル・画像・音声・本文・マスターデータ・APK）、ゲームのデータを開く鍵、Live2D の実行ファイル。**どれも配布しません。**使う人がそれぞれ、自分のゲーム（APK）から自分の PC で作ります
 
 ## 使い方

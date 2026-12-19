@@ -116,6 +116,22 @@ index 0a0a9c5..a08c7bb 100644
      const e = atlas.m_RenderDataMap.find(([k]) => JSON.stringify(k) === key);
      if (!e) throw new Error(`sprite ${id} (${t.m_Name}): not in the render data of atlas ${atlas.m_Name}`);
      return e[1];
+diff --git a/src/engine/anim.js b/src/engine/anim.js
+index 29f3329..a25071d 100644
+--- a/src/engine/anim.js
++++ b/src/engine/anim.js
+@@ -75,8 +75,9 @@ export class AnimClip {
+     if (!Array.isArray(names) || names.length !== clip.bindings.length)
+       throw new AnimError(`clip ${key}: ${names ? names.length : "no"} names for ${clip.bindings.length} bindings`);
+     return AnimClip._mecanim(clip, key, clip.bindings.map((b, i) => ({
+-      path: names[i].path, cls: b.scriptClass?.split("|").at(-1) || b.class, typeID: b.typeID, attribute: names[i].attribute, curves: b.curves || 1,
+-      pptr: !!b.pptr })));
++      path: names[i].path, cls: b.scriptClass?.split("|").at(-1) || b.class, typeID: b.typeID, curves: b.curves || 1, pptr: !!b.pptr,
++      // (a PPtr curve on m_Sprite is stored without attribute, as in fromMecanim: 泡沫の箱庭 第8話's aura)
++      attribute: b.pptr && names[i].attribute == null && !b.attributeCrc ? "m_Sprite" : names[i].attribute })));
+   }
+ 
+   static _mecanim(clip, name, named) {
 diff --git a/src/engine/audio.js b/src/engine/audio.js
 index 2b16e04..7ecc3c9 100644
 --- a/src/engine/audio.js
@@ -1688,10 +1704,10 @@ index 0000000..a5651ed
 +               rigOf } = depthKit();
 diff --git a/src/story/lighting-parts.js b/src/story/lighting-parts.js
 new file mode 100644
-index 0000000..066f06a
+index 0000000..79bbd7e
 --- /dev/null
 +++ b/src/story/lighting-parts.js
-@@ -0,0 +1,1746 @@
+@@ -0,0 +1,1775 @@
 +import { UnityProgram, sharedProgram } from "../engine/glsl.js";
 +import { untracked } from "../engine/gltrack.js";
 +import { GLTarget } from "../engine/texture.js";
@@ -1775,6 +1791,7 @@ index 0000000..066f06a
 +${paint ? "in vec2 vSide;" : ""}
 +layout(location = 0) out vec4 o0;
 +${paint ? "" : "in float vZ;\nin vec2 vN;\nlayout(location = 1) out vec4 o1;\nlayout(location = 2) out vec4 o2;\nlayout(location = 3) out vec4 o3;\nuniform vec4 lit_Base;\nuniform sampler2D lit_NormalMap;"}
++${paint ? "" : SKIN_TEXEL}
 +void main() {
 +  vec4 t = texture(_MainTex, vUv);
 +  float a = t.a * vColor.a * cubism_ModelOpacity;
@@ -1796,8 +1813,9 @@ index 0000000..066f06a
 +  // yet: the blend's 1 - dst alpha) puts the thin parts over nothing in (a sheer sleeve, a faded edge over the
 +  // background: left out, the figure had holes)
 +  // (modes 6, 7: a sheer part, lighting-parts.js sheerMode) none over anything; the thin pass's over nothing
-+  o0 = mode == 5 ? vec4(lit_Info.x, a, lit_Info.z, 1.0)
-+     : mode == 0 || mode == 3 || mode == 7 || (mode == 4 && a < 0.5) ? vec4(lit_Info.xyz, 1.0) * a : mode != 6 && (a >= 0.5 || mode == 2) ? vec4(lit_Info.xyz, 1.0) : vec4(0.0);
++  vec3 info = vec3(lit_Info.xy, skinB(lit_Info.z, t.rgb));
++  o0 = mode == 5 ? vec4(info.x, a, info.z, 1.0)
++     : mode == 0 || mode == 3 || mode == 7 || (mode == 4 && a < 0.5) ? vec4(info, 1.0) * a : mode != 6 && (a >= 0.5 || mode == 2) ? vec4(info, 1.0) : vec4(0.0);
 +  o1 = vec4(lit_Tone.rgb, 1.0) * a;
 +  o2 = vec4(lit_Base.rgb, 1.0) * a;
 +  // the normal: the baked map's (in the texture's space, turned back to the screen's by where the texture is drawn
@@ -1823,6 +1841,12 @@ index 0000000..066f06a
 +// (one read under a branch has no derivatives); the mask read for every part, used where it has one (lit v 1, 2 inverted).
 +// Not for a model with baked normals (lit_NormalMap). lit_Mode: INFO_SRC's lit_Info.w (a sheer part's 6, 7 here), -1
 +// the neck's pass
++// the glsl of the two shaders of the info
++const SKIN_TEXEL = `// (skinParts) the info's b of a skin part without its mark where the texel is not skin
++float skinB(float b, vec3 c) {
++  if (abs(fract(fract(b) * 8.0) - 0.25) > 0.12) return b;
++  return c.r > 0.8 && c.r - c.b > 0.04 && c.r - c.b < 0.5 && c.r - c.g > 0.015 && c.g - c.b < 1.7 * (c.r - c.g) && c.g - c.b > -0.06 ? b : b - 0.03125;
++}`;
 +const BATCH_COLS = 11;
 +const BATCH_SRC = (n, paint) => `#ifdef VERTEX
 +#version 300 es
@@ -1878,6 +1902,7 @@ index 0000000..066f06a
 +in vec4 vColor; in vec2 vUv; in vec2 vMask;
 +layout(location = 0) out vec4 o0;
 +${paint ? "" : "layout(location = 1) out vec4 o1;\nlayout(location = 2) out vec4 o2;\nlayout(location = 3) out vec4 o3;"}
++${paint ? "" : SKIN_TEXEL}
 +void main() {
 +  vec4 t = texture(lit_Tex0, vUv);
 +${Array.from({ length: n - 1 }, (_, i) => `  vec4 t${i + 1} = texture(lit_Tex${i + 1}, vUv); if (vOp.y > ${i}.5) t = t${i + 1};`).join("\n")}
@@ -1899,7 +1924,8 @@ index 0000000..066f06a
 +  int mode = int(lit_Mode + 0.5);
 +  if (vInfo.w > 0.5) mode = mode == 1 ? 6 : mode == 3 ? 7 : mode;
 +  if (mode == 3 && a >= 0.5) discard;
-+  o0 = mode == 0 || mode == 3 || mode == 7 || (mode == 4 && a < 0.5) ? vec4(vInfo.xyz, 1.0) * a : mode != 6 && a >= 0.5 ? vec4(vInfo.xyz, 1.0) : vec4(0.0);
++  vec3 info = vec3(vInfo.xy, skinB(vInfo.z, t.rgb));
++  o0 = mode == 0 || mode == 3 || mode == 7 || (mode == 4 && a < 0.5) ? vec4(info, 1.0) * a : mode != 6 && a >= 0.5 ? vec4(info, 1.0) : vec4(0.0);
 +  o1 = vec4(vTone.rgb, 1.0) * a;
 +  o2 = vec4(vBase.rgb, 1.0) * a;
 +  o3 = vec4(vZ, vN, 1.0) * a;`}
@@ -1967,6 +1993,13 @@ index 0000000..066f06a
 +  const s = like[3] > 0 ? like : any;
 +  return s[3] > 0 ? [s[0] / s[3], s[1] / s[3], s[2] / s[3]] : SKIN_TONE.slice();
 +};
++// (skinParts) a texel of the characters' skin: one palette in all the models (the face 1 0.95 0.91, its shade 0.94 0.76
++// 0.76): light, red over green and over blue, green over blue by less than a cream's or a beige's. Not by the parts' mean
++// colours (a white shirt's, a cream skirt's as near the face's as the legs' with their painted shades). A part with
++// SKIN_PART of its opaque texels such, 2026-12-20; of it the texels that are (SKIN_TEXEL, a little wider: the blush, the
++// shades): a leg with its sock, a thigh with the top of its tights are one part (立希 live_01, ちえり roomwear_01)
++const isSkin = (r, g, b) => r > 0.9 && r - b >= 0.06 && r - b <= 0.32 && r - g >= 0.025 && g - b <= 1.6 * (r - g) && g - b >= -0.03;
++const SKIN_PART = 0.15, SKIN_B = 0.03125;   // ... and what it adds to the info's b (lighting.js skinOf)
 +const TURNS_EVERY = 400;                   // the turns' depth again at most this often (ms)
 +const NORMAL_Z = 1;                        // the turns' depth this deep for the normals
 +const FLAT = 0.04;                         // a drawable whose depth varies less than this part of its size: flat (the
@@ -2007,6 +2040,7 @@ index 0000000..066f06a
 +    this.neck = false;                     // the neck's shape target (lighting.js: no shade computed on it)
 +    this.hardInfo = true;                  // the info unmixed (INFO_SRC: lit_Info.w; false: blended, the lab's A/B)
 +    this.keepUnder = true;                 // (hardInfo) a thin part over another: the one under it kept (false: mixed, the A/B)
++    this.skinParts = false;                // the body's and the arms' parts that are skin told in the info's b (SKIN_B)
 +    this.sheerParts = false;               // (hardInfo) a sheer part never in front of another (sheerMode; lighting.js sheerParts)
 +    this.rigHair = true;                   // the hair the rig sways is hair (m.hair; false: by the shapes only, the lab's A/B)
 +    this.batch = false;                    // (lean, direct) a figure's parts in one draw, not one each (BATCH_SRC; setLighting batch)
@@ -2426,7 +2460,7 @@ index 0000000..066f06a
 +    // from it to the part under it pixel by pixel: their outlines' edge shade in blots
 +    const sheer = new Uint8Array(n);
 +    ch.renderers.forEach((r, i) => { const c = all8[i]; if (c && !isMultiply(r) && c[7] < SHEER_SOLID && c[8] < SHEER_MEAN) sheer[i] = 1; });
-+    m = { tone, toneN, toneNH, toneB, toneG, own, caster, base, size, mean, multiplies: mul.length, texOf, maps: [], sheer,
++    m = { tone, toneN, toneNH, toneB, toneG, own, caster, base, size, mean, multiplies: mul.length, texOf, maps: [], sheer, skin: Float32Array.from(all8, (c) => (c ? c[9] : 0)),
 +          z, zbuf: buffer(z), n: nrm, nbuf: buffer(nrm), head: dep ? dep.head : null, arm, hair, rest, hand, fore, vaos: new Map(),
 +          depth: { source: dep ? "turns" : "none", nod: dep ? dep.nod : 0 }, depthAt: performance.now() };
 +    this.models.set(d, m);
@@ -2871,7 +2905,7 @@ index 0000000..066f06a
 +      const cx = i % COLS, cy = Math.floor(i / COLS);
 +      // the colour where it is opaque; the multiplier it is as a multiply drawable (1 - (1 - colour) x alpha) where
 +      // it is drawn at all
-+      let R = 0, G = 0, B = 0, A = 0, cov = 0, eR = 0, eG = 0, eB = 0, eA = 0, sA = 0, solid = 0;
++      let R = 0, G = 0, B = 0, A = 0, cov = 0, eR = 0, eG = 0, eB = 0, eA = 0, sA = 0, solid = 0, skin = 0;
 +      for (let y = 0; y < TILE; y++) for (let x = 0; x < TILE; x++) {
 +        const k = ((cy * TILE + y) * W + cx * TILE + x) * 4, a = px[k + 3] / 255;
 +        if (a >= 0.1) {
@@ -2880,10 +2914,12 @@ index 0000000..066f06a
 +        }
 +        if (a < 0.5) continue;
 +        R += px[k] * a; G += px[k + 1] * a; B += px[k + 2] * a; A += a * 255; cov++;
++        if (isSkin(px[k] / 255, px[k + 1] / 255, px[k + 2] / 255)) skin++;
 +      }
 +      if (!eA) return null;
-+      // [7] how much of it is opaque (alpha 0.9 and over), [8] its mean alpha where drawn (sheer: lighting.js sheerParts)
-+      return [...(A > 0 ? [R / A, G / A, B / A] : [eR / eA, eG / eA, eB / eA]), eA / (TILE * TILE), eR / eA, eG / eA, eB / eA, solid / eA, sA / eA];
++      // [7] how much of it is opaque (alpha 0.9 and over), [8] its mean alpha where drawn (sheer: lighting.js sheerParts),
++      // [9] how much of it is skin (isSkin)
++      return [...(A > 0 ? [R / A, G / A, B / A] : [eR / eA, eG / eA, eB / eA]), eA / (TILE * TILE), eR / eA, eG / eA, eB / eA, solid / eA, sA / eA, cov ? skin / cov : 0];
 +    });
 +  }
 +
@@ -3126,7 +3162,8 @@ index 0000000..066f06a
 +    // read it)
 +    const infoB = (it, m) => {
 +      const i = it.renderer.index, il = infoLayer(it, m);
-+      return m.caster[i] + 2 * il + (this.armSides && il === 6 && m.arm ? ARM_SIDE_B[m.arm[i]] || 0 : 0) + (il === 2 && m.ear && m.ear[i] ? 0.125 : 0);
++      return m.caster[i] + 2 * il + (this.armSides && il === 6 && m.arm ? ARM_SIDE_B[m.arm[i]] || 0 : 0) + (il === 2 && m.ear && m.ear[i] ? 0.125 : 0)
++        + (this.skinParts && (il === 1 || il === 6) && m.skin && m.skin[i] >= SKIN_PART ? SKIN_B : 0);
 +    };
 +    // the skin drawn over the face reaching below it (_neckOf: overlay) left out of the info (and the cover, the wide)
 +    const left = (it, m) => {
@@ -3145,7 +3182,7 @@ index 0000000..066f06a
 +      draw(3);
 +      gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
 +    };
-+    const hairAcc = new Map(), whole = new Map();
++    const hairAcc = new Map(), hairCol = new Map(), whole = new Map();
 +    // (batch) the parts' table (_batchTable), its rows filled in drawInfo's first loop, and the passes' lists
 +    const ds = new Set(items.map((it) => it.drawing));
 +    const T = this.batch && fast && [...ds].every((d) => this._batchOf(d, this.models.get(d))) ? this._batchTable(ds) : null;
@@ -3205,6 +3242,11 @@ index 0000000..066f06a
 +      if (il === 0 || il === 5 || il === 8) {
 +        const w = d.slots[i].count, acc = hairAcc.get(d) || [0, 0, 0, 0];
 +        acc[0] += b[i * 3] * w; acc[1] += b[i * 3 + 1] * w; acc[2] += b[i * 3 + 2] * w; acc[3] += w; hairAcc.set(d, acc);
++        // (hairC) the same for its colour and shadow colour, the lighter parts more (the black ribbons and lines not)
++        const y = il === 8 ? 0 : w * (0.299 * b[i * 3] + 0.587 * b[i * 3 + 1] + 0.114 * b[i * 3 + 2]) ** 2;
++        const hc = hairCol.get(d) || [0, 0, 0, 0, 0, 0, 0];
++        for (let j = 0; j < 3; j++) { hc[j] += b[i * 3 + j] * y; hc[3 + j] += (ot ? ot[j] : tt[i * 3 + j]) * y; }
++        hc[6] += y; hairCol.set(d, hc);
 +      }
 +      used.add(d);
 +      if (T) {
@@ -3435,7 +3477,10 @@ index 0000000..066f06a
 +    for (const d of used) { d.last.prog = null; d.last.state = null; d.last.vao = null; }
 +    // chars: the drawings in the order of their number in the info target (g = (k + 1) / 16 for chars[k])
 +    return used.size ? { info, tone, base, paint, depth, wide, wideS, cwide, cbody, tileW, tileA, neck: neckT, pick: pickT, order: n, chars: [...chars.keys()],
-+                           hairL: new Map([...hairAcc].map(([d, a]) => [d, a[3] > 0 ? lstarOf([a[0] / a[3], a[1] / a[3], a[2] / a[3]]) : 0])), whole } : null;
++                           hairL: new Map([...hairAcc].map(([d, a]) => [d, a[3] > 0 ? lstarOf([a[0] / a[3], a[1] / a[3], a[2] / a[3]]) : 0])),
++                           // (hairHue) the same hair's colour and shadow colour: { base, tone }
++                           hairC: new Map([...hairCol].filter(([, a]) => a[6] > 0).map(([d, a]) =>
++                             [d, { base: [a[0] / a[6], a[1] / a[6], a[2] / a[6]], tone: [a[3] / a[6], a[4] / a[6], a[5] / a[6]] }])), whole } : null;
 +  }
 +}
 diff --git a/src/story/lighting-rig.js b/src/story/lighting-rig.js
@@ -3601,13 +3646,14 @@ index 0000000..63fee25
 +};
 diff --git a/src/story/lighting.js b/src/story/lighting.js
 new file mode 100644
-index 0000000..3df26df
+index 0000000..35e8c2e
 --- /dev/null
 +++ b/src/story/lighting.js
-@@ -0,0 +1,2796 @@
+@@ -0,0 +1,2932 @@
 +import { UnityProgram } from "../engine/glsl.js";
 +import { untracked } from "../engine/gltrack.js";
 +import { GLTarget } from "../engine/texture.js";
++import { mat4 } from "../engine/math.js";
 +import { PartsView } from "./lighting-parts.js";
 +import { prefetchRig, rigCheck, rigState } from "./lighting-rig.js";
 +
@@ -3817,11 +3863,21 @@ index 0000000..3df26df
 +// and on a light part (the L* of its mean colour, uBase: one value per part, not per texel) x uClothLight from L* 62
 +// to 76 on, as the hair's (ユーザー「髪の影とくらべて、服のカゲが濃く浮いている…同じ処理いれられる？」); 1 and 1 as before
 +uniform float uEdgeCloth; uniform float uClothLight;
++// (edgeSkin, the user's, 2026-12-20 「手や脚などの肌のカゲだけ、少し薄くして、ぼかす」) the edge shade on the skin (the arms, the
++// hands, the legs, the shoulders, the neck) this much of that, its inner edge softer as uLitSoft's; 1 and 0 as the rest
++uniform float uEdgeSkin; uniform float uSkinSoft;
++// (skinTone, the user's, 2026-12-20 「肌のカゲイロだけ、肌の色にもっとよせる」) that shade in the artist's own shadow colour of
++// the skin, by this much: the parts' (a leg's, its mean) under the scene's hue came out a lavender grey beside the pink
++// painted under the skirt
++uniform float uSkinTone;
++const vec3 SKIN_SHADE = vec3(0.94, 0.8, 0.835);   // the skin's painted shade over its lit colour, one in all the models
 +float lstarOf(vec3 c) {
 +  vec3 l = mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c));
 +  float y = dot(l, vec3(0.2126, 0.7152, 0.0722));
 +  return y > 0.008856 ? 116.0 * pow(y, 1.0 / 3.0) - 16.0 : 903.3 * y;
 +}
++uniform vec2 uNapeFar;   // (uNape) its oval wider away from the light (x), longer down (y); 1 as it is
++uniform float uFaceGap;   // (the head hair) a hole between two locks with the face in it gone over as a gap (rayHit)
 +uniform vec2 uEdgeGap0;   // a gap out of the layer with it again past: no outline up to x px, one from y
 +// the info over a wider view (lighting-parts.js: the figures out of the screen too; uWideS the screen's share of it,
 +// uWideSize its pixels; uWideOn) and the edge field over it (_edgeField: per pixel its nearest edge pixel of its own
@@ -3871,6 +3927,7 @@ index 0000000..3df26df
 +  return uCharOn > 0.5 ? uTileA[gK].xy + wq * uTileA[gK].zw : wq;
 +}
 +vec2 gDir; float gKey;   // this pixel's character's
++uniform vec3 uHairHue[8];   // (hairHue) the scene's hue in the shades of each figure's hair (0, 5, 8): hairShadeHue
 +uniform vec3 uLight; uniform vec3 uShadeHue; uniform float uDepth; uniform float uAmb; uniform float uDeepen;
 +uniform sampler2D uNorm; uniform float uForm; uniform float uFormSoft; uniform float uNormR0;
 +uniform float uPaintSide;
@@ -3918,6 +3975,8 @@ index 0000000..3df26df
 +bool earOf(float b) { return fract(b) > 0.06; }
 +// (uArmSide) an arm's side from the info's b (its fraction: caster + 2 x layer whole): 1 the left, 2 the right, 0 none
 +float armSideOf(float b) { return floor(fract(b) * 8.0 + 0.5); }
++// (edgeSkin) a part of the body or the arms that is skin (b + 1/32: lighting-parts.js skinParts)
++bool skinOf(float b) { float l = layerOf(b); return (abs(l - 1.0) < 0.5 || abs(l - 6.0) < 0.5) && abs(fract(fract(b) * 8.0) - 0.25) < 0.12; }
 +// (gOverOn) this pixel's layer one whose outline is taken under what hides it (rayHit): an arm with a side known
 +// (uArmSide; the other arm), or the hair (uHandHair; an arm or a hand). Set in main. Kept to a few operations a step in
 +// mineAt: the shader near the most that compiles (the GPU reset with more, 2026-12-09)
@@ -4085,6 +4144,7 @@ index 0000000..3df26df
 +  }
 +  return -1.0;
 +}
++float gHole = -1.0;   // (uFaceGap) how far the hole between two locks, the face in it, the ray away from the light went over; -1 none
 +vec3 rayHit(vec2 st, vec2 ray, float ch, float lay) {
 +  float h1 = -1.0, w = 0.0;
 +  bool gap = false, arm = abs(lay - 6.0) < 0.5;
@@ -4100,6 +4160,8 @@ index 0000000..3df26df
 +  // Only on the ray away from the light: on the one toward it the cheek's edge had been taken as the side hair's lit
 +  // outline, the half of the side hair by the cheek left unshaded as the lit half of a narrow part (bandAt)
 +  bool headSkip = hairSkip && abs(lay - 5.0) < 0.5 && (ray.x > 0.0) == (gDir.x < 0.0), inFace = false;
++  bool hole = false;
++  float hO = 0.0;
 +  float fS = 0.0;
 +  // (an arm, the ray away from the light) on the figure's far side (of the neck's middle; full half the neck's width
 +  // on) its own body is an outline after all: a hand in front of the body there shaded as the forearm leading to it
@@ -4135,6 +4197,13 @@ index 0000000..3df26df
 +      if (ot && !oth) oI = i;
 +      oth = ot;
 +    }
++    // (gHole) the cheek the lit outline of that lock by the hole: shaded on its far half at most, as below the cheek
++    // (where the neck is its lit outline); all across it an island between the two
++    // (a narrow lock only, from the cheek to the hole: on a wide one the shade's edge had a dent by the hole)
++    if (gHole >= 0.0 && gLitRay && m >= 0.5 && faceAt(q, ch)) {
++      float t = (float(i) - 0.5) / 16.0;
++      return vec3(t + 2.0 * smoothstep(0.45, 0.65, t + gHole), -1.0, 0.0);
++    }
 +    if (hairSkip && m >= 0.5) {
 +      float t0 = float(i - 1) / 16.0, t1 = float(i) / 16.0;
 +      if (gap) {
@@ -4144,6 +4213,7 @@ index 0000000..3df26df
 +          if (mineAt(st + ray * uPx * uEdgeShadeW * tm, ch, lay) >= 0.5) t1 = tm; else t0 = tm;
 +        }
 +        sk += max(0.5 * (t0 + t1) - gS, 0.0);
++        if (hole) { gHole = hO; hole = false; }
 +        t0 = float(i - 1) / 16.0; t1 = float(i) / 16.0;
 +      }
 +      if (headSkip) {
@@ -4182,7 +4252,8 @@ index 0000000..3df26df
 +        if (mineAt(st + ray * uPx * uEdgeShadeW * tm, ch, lay) >= 0.5) t0 = tm; else t1 = tm;
 +      }
 +      float h = 0.5 * (t0 + t1);
-+      if (inFace) {
++      // (uFaceGap) the hair again a narrow gap past the face (below): a hole between two locks, not the ear by the back hair
++      if (inFace && uFaceGap < 0.5) {
 +        // (headSkip) the face up to the outline: the outline where the face began
 +        if (inSkip) { sk += fS - skS; inSkip = false; }
 +        float hf = fS - sk;
@@ -4227,7 +4298,15 @@ index 0000000..3df26df
 +      float wb = g < 0.0 ? 0.0 : 1.0 - smoothstep(uEdgeGap.x, uEdgeGap.y, g);
 +      // (hairSkip) a lock over it up to its outline not counted; its outline as far as counted (he)
 +      if (inSkip) { sk += h - skS; inSkip = false; }
-+      float he = h - sk;
++      // (uFaceGap) from where the face began: the outline there as it was, the less so the narrower the gap to the hair
++      // past it (as any gap). The skin and a sliver of back hair seen between the lock by the cheek and the one before
++      // the ear: that lock shaded on the hole's rows only, a square patch (そよ, her head turned from the light, 2026-12-19)
++      float hF = inFace ? fS : h;
++      hole = inFace; inFace = false; hO = hF;
++      // (its lower end too, where only the back hair shows: the face a little above there)
++      if (uFaceGap > 0.5 && headSkip && !hole && wb > 0.0)
++        for (int j = 1; j <= 4; j++) if (faceAt(qe + vec2(0.0, uPx.y * uEdgeShadeW * 0.1 * float(j)), ch)) hole = true;
++      float he = hF - sk;
 +      if (h1 < 0.0) { h1 = he; w = wb; if (wb <= 0.0) return vec3(h1, -1.0, 0.0); }
 +      else if (g < 0.0 || g > 0.5 * (uEdgeGap.x + uEdgeGap.y)) return vec3(h1, he, w);
 +      gap = true; gS = h;
@@ -4444,6 +4523,8 @@ index 0000000..3df26df
 +    // (the neck is the body in the info, lighting-parts.js: the body's edge shade goes on over it, no seam)
 +    float layE = lay;
 +    float lSoft = litSoftOf(lay);
++    bool skin = (uEdgeSkin < 0.999 || uSkinSoft > 0.001) && skinOf(me.b);
++    if (skin) lSoft = max(lSoft, uSkinSoft);
 +    uEdgeShadeW *= 1.0 + lSoft * (0.16 + 0.64 * lSoft);
 +    if (abs(layE) < 0.5 || abs(layE - 5.0) < 0.5 || abs(layE - 8.0) < 0.5)
 +      hairK = uEdgeHair * (uHairL[k] > 0.0 ? mix(1.0, uHairLight, smoothstep(62.0, 76.0, uHairL[k])) : 1.0);
@@ -4451,6 +4532,7 @@ index 0000000..3df26df
 +      vec4 CB = texture(uBase, vUv);
 +      hairK = uEdgeCloth * (CB.a > 0.01 ? mix(1.0, uClothLight, smoothstep(62.0, 76.0, lstarOf(clamp(CB.rgb / CB.a, 0.0, 1.0)))) : 1.0);
 +    }
++    if (skin) hairK *= uEdgeSkin;
 +    if (uEdgeK[k] > 0.001 && abs(layE - 2.0) > 0.5 && uEPass > 1.5 && uEPass < 2.5) {
 +      // (uEPass 2) the edge shade drawn on its own (uEPass 1, below) and smoothed (_eSmooth: within this figure's
 +      // layer): one even band, its shape taken where the smoothed share is over half (no streaks along strands, no
@@ -4568,6 +4650,7 @@ index 0000000..3df26df
 +            for (int w = 0; w < 2; w++) {
 +              if (w == 1 && !(H.x > 0.0 || r == 0)) break;
 +              gLitRay = w == 1;
++              if (w == 0) gHole = -1.0;
 +              vec3 X = rayHit(st, w == 0 ? ray : -ray, me.g, layE);
 +              if (w == 0) H = X; else hitL = mix(X.x > 0.0 ? X.x : 2.0, X.y > 0.0 ? X.y : 2.0, X.z);
 +            }
@@ -4658,6 +4741,10 @@ index 0000000..3df26df
 +          // (sideBoth, uBothM) the one side's oval fading into the soft one as the light turns above or below
 +          float nm = uNapeBand > 0.5 ? uBothM[k] : 0.0;
 +          vec2 r = vec2(nm > 0.999 ? 0.5 * nw + uNape * uEdgeShadeW : 1.3 * uNape * nw, 0.5 * (top - bot));
++          // (uNapeFar) its half away from the light this much wider (x), its lower half this much longer (y), the rest
++          // where it was: the shade holds all it had (the one side's only, not the thin bands' of both)
++          vec2 fr = vec2(sAway * (np.x - nc.x) > 0.0 ? uNapeFar.x : 1.0, np.y < nc.y ? uNapeFar.y : 1.0);
++          r *= mix(fr, vec2(1.0), nm);
 +          napeE = 1.0 - smoothstep(0.85, 1.0, length((np - nc) / max(r, vec2(1.0))));
 +          // the half away from the light only, cut behind the neck (hidden by it): on the lit side no shade round it,
 +          // the oval's edge stood out (ユーザー, 2026-12-08)
@@ -4747,7 +4834,9 @@ index 0000000..3df26df
 +  vec4 T = texture(uTone, vUv);
 +  vec3 tone = T.a > 0.002 ? T.rgb / T.a : vec3(0.86, 0.76, 0.82);
 +  vec3 light = uLight * mix(0.97, 1.03, gKey);          // a character nearer the light a little brighter
-+  vec3 sh = light * pow(max(tone, vec3(0.05)), vec3(uDepth)) * uShadeHue;
++  vec3 hue = uShadeHue;
++  { float l = layerOf(me.b); if (id >= 0 && id < 8 && (abs(l) < 0.5 || abs(l - 5.0) < 0.5 || abs(l - 8.0) < 0.5)) hue = uHairHue[id]; }
++  vec3 sh = light * pow(max(tone, vec3(0.05)), vec3(uDepth)) * hue;
 +  float form = 0.0, edge = 0.0;
 +#ifndef PARTS_LITE
 +  if (uForm > 0.001) {
@@ -4776,11 +4865,23 @@ index 0000000..3df26df
 +  // shadow colours there (the part's, the stage's, the artist's deepened), no edge shade. FS_MUL's stage colour is in
 +  // here then (uMulShadow; that pass left out), by the same band
 +  float sl = uSideLit > 0.0 ? clamp(eshade * uSideLit, 0.0, 1.0) : 0.0;
-+  float sd = max(max(max(max(max(occ, form), edge) * (1.0 - p), uAmb), side), uSideLit > 0.0 ? 0.0 : eshade * hairK) * (1.0 - sl);
++  float sdO = max(max(max(max(occ, form), edge) * (1.0 - p), uAmb), side), sdE = uSideLit > 0.0 ? 0.0 : eshade * hairK;
++  float sd = max(sdO, sdE) * (1.0 - sl);
 +  // the artist's shadows on the part's side away from the light: deeper (by their own colour again)
 +  float away = p > 0.004 ? smoothstep(0.05, 0.7, -dot(P.gb / p * 2.0 - 1.0, gDir)) : 0.0;
 +  // the artist's shadows deeper by uDeepen (darker scenes, the strong light), in the scene's hue
-+  vec3 f = mix(light, sh, sd) * mix(vec3(1.0), tone * uShadeHue, p * max(uDeepen, uPaintSide * away) * (1.0 - sl));
++  vec3 fs = mix(light, sh, sd);
++#ifndef PARTS_LITE
++  // (uSkinTone) what the edge shade adds over the rest (uAmb's tint on all the figure as the face's: no seam between
++  // them), as dark as it was: the skin's painted shade to the power as dark, no more than SKIN_SHADE twice over (a dark
++  // scene's: a red), the rest of it grey
++  if (uSkinTone > 0.001 && sdE > sdO && skinOf(me.b)) {
++    float lS = lum(sh / light), n = min(log(min(lS, 0.99)) / log(lum(SKIN_SHADE)), 2.0);
++    vec3 sk = pow(SKIN_SHADE, vec3(n)); sk *= lS / lum(sk);
++    fs = mix(mix(light, sh, sdO), mix(sh, light * sk, uSkinTone), (sdE - sdO) / max(1.0 - sdO, 0.001));
++  }
++#endif
++  vec3 f = fs * mix(vec3(1.0), tone * hue, p * max(uDeepen, uPaintSide * away) * (1.0 - sl));
 +  o = vec4(mix(vec3(1.0), f, a), 1.0);
 +  if (uSideLit > 0.0) o.rgb *= mix(vec3(1.0), mix(uLight, uMulShadow, uAmb * (1.0 - sl)), a);
 +}`;
@@ -4821,6 +4922,15 @@ index 0000000..3df26df
 +// and amounts; without the characters' ids their directions uXG
 +uniform vec2 uXDirs[16]; uniform float uXKeys[16]; uniform vec3 uXRim[2]; uniform float uXAmt[2]; uniform vec2 uXG[2];
 +uniform float uBounce; uniform float uBounceW; uniform vec3 uEnvL; uniform vec3 uEnvR; uniform vec3 uEnvT; uniform vec3 uEnvB;
++// (bounceFace) how much of the bounce a face takes (1 as the rest); with the characters' ids (uIds: uMask the info). The
++// ears as the rest
++uniform float uBounceFace;
++bool faceAt(vec2 q, float g) {
++  vec4 S = texture(uMask, q);
++  if (S.a < 0.3) return false;
++  float b = S.b / S.a;
++  return abs(S.g / S.a - g) < 0.02 && abs(floor((b + 0.5) / 2.0) - 2.0) < 0.5 && fract(b) < 0.06;
++}
 +// the surroundings' colour toward d
 +vec3 env(vec2 d) {
 +  vec3 c = uEnvR * max(d.x, 0.0) + uEnvL * max(-d.x, 0.0) + uEnvT * max(d.y, 0.0) + uEnvB * max(-d.y, 0.0);
@@ -4867,6 +4977,12 @@ index 0000000..3df26df
 +      bounce += env(d) * w * (1.0 - A(vUv + d * uPx * uBounceW));
 +    }
 +    bounce = a * uBounce * bounce / 4.0;
++    // (one pixel round it too: where its edge is half another layer's the layer reads as one between)
++    if (uIds > 0.5 && uBounceFace < 0.999 && dot(bounce, bounce) > 0.0) {
++      float g = M.g / a;
++      if (faceAt(vUv, g) || faceAt(vUv + vec2(uPx.x, 0.0), g) || faceAt(vUv - vec2(uPx.x, 0.0), g)
++          || faceAt(vUv + vec2(0.0, uPx.y), g) || faceAt(vUv - vec2(0.0, uPx.y), g)) bounce *= uBounceFace;
++    }
 +  }
 +  // the other lights' rims (a lamp on the other side, the screen behind): as the key rim, nearer brighter
 +  vec3 extra = vec3(0.0);
@@ -5151,6 +5267,32 @@ index 0000000..3df26df
 +                                              // lights (lights: [{kind, src | dir, rim, amt}], 2 at most)
 +                                              bounce: 0.35, bounceW: 0.003, local: 0, kind: "dir", shade: 0, glow: 0.1,
 +                                              glowChar: 0.05, glowT: 0.75, side: 0.4, edgeShade: 0, edgeShadeW: 0.07, edgeShadeSide: 0, lights: [] });
++// (hairHue) the scene's hue (shadeHue, multiplied into the shades) fitted to a hair of the mean colour `base` and shadow
++// colour `tone` (sRGB 0..1). A hue against a colourful hair's own takes its colour away: 祥子's light blue under the orange
++// of adv_bkg_stage_000133 a grey brown (the user's, 2026-12-19; 愛音 and 燈, pale hair, fine), where the artist's painted
++// shades are more colourful than the hair in the light (some 1.4 times). The shade as bright as before; its colour (each
++// channel over the brightness, less 1) along the hair's own HAIR_KEEP of the hair's at least, across it HAIR_TURN of that
++// at most; by how colourful the hair is (HAIR_C: none below the first, all from the second) and only where the shade
++// comes out dull (its colour against HAIR_KEEP of the hair's, HAIR_DULL: all to the first, none from the second) or of
++// the colour against the hair's (the cosine between them, HAIR_AGAINST: all to the first). One of another hue beside it
++// and as colourful (愛音's pink violet under a blue) stays the scene's
++const HAIR_KEEP = 1.35, HAIR_TURN = 0.45, HAIR_C = [0.03, 0.1], HAIR_DULL = [0.5, 1], HAIR_AGAINST = [-0.7, 0];
++const ramp = (v, a, b) => { const t = clamp((v - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
++export const hairShadeHue = (hue, base, tone, depth = 1, amount = 1) => {
++  const lum = (c) => Math.max(0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2], 1e-3);
++  const of = (c) => { const l = lum(c); return c.map((v) => v / l - 1); };
++  const B = of(base), n = Math.hypot(...B), w = amount * ramp(n, HAIR_C[0], HAIR_C[1]);
++  if (!(w > 0)) return hue;
++  const own = base.map((v, i) => Math.max(v, 0.02) * Math.max(tone[i], 0.05) ** depth), sh = own.map((v, i) => v * hue[i]);
++  const u = B.map((v) => v / n), R = of(sh), r = Math.hypot(...R), along = R[0] * u[0] + R[1] * u[1] + R[2] * u[2];
++  const fine = r * ramp(along / Math.max(r, 1e-4), HAIR_AGAINST[0], HAIR_AGAINST[1]) / (HAIR_KEEP * n);
++  const on = w * (1 - ramp(fine, HAIR_DULL[0], HAIR_DULL[1]));
++  if (!(on > 0)) return hue;
++  const off = R.map((v, i) => v - along * u[i]), keep = Math.max(along, HAIR_KEEP * n);
++  const m = Math.min(1, HAIR_TURN * keep / Math.max(Math.hypot(...off), 1e-4));
++  const c = u.map((v, i) => Math.max(1 + v * keep + off[i] * m, 0.02)), k = lum(sh) / lum(c);
++  return hue.map((v, i) => lerp(v, c[i] * k / own[i], on));
++};
 +// the rim's strength over the preset's amount (a rim easy to see, not a line)
 +const RIM_GAIN = 1;
 +// the side shade's line: from the shoulder away from the light (this far from the body's middle toward its edge, the
@@ -5358,6 +5500,7 @@ index 0000000..3df26df
 +    this.hairLight = 1;                     // (light hair) the edge shade on it of the rest of the hair's (FS_PARTS uHairLight)
 +    this.hair = 1;                          // the edge shade on the hair, of the rest's (FS_PARTS uEdgeHair; setLighting hair)
 +    this.cloth = 1;                         // the edge shade on the rest (clothes, skin, props) (FS_PARTS uEdgeCloth; setLighting cloth)
++    this.edgeSkin = 1; this.skinSoft = 0; this.skinTone = 0;   // the edge shade on the skin: this much of the rest's, its inner edge softer and in the skin's painted shadow colour (FS_PARTS uEdgeSkin, uSkinSoft, uSkinTone)
 +    this.clothLight = 1;                    // ... on a light part, this much again (FS_PARTS uClothLight; setLighting clothLight)
 +    this.both = false;                      // the edge shade on both sides (the side away from the light as now, and the
 +                                            // same again with the light mirrored left / right: the lit side too); false
@@ -5375,6 +5518,11 @@ index 0000000..3df26df
 +    this.neckColumn = false;                // the neck's box to where it widens into the shoulders (_neckColumn)
 +    this.armTopEdge = false;                // (armTopEdge) an arm's top lying across the body no outline (uArmTop)
 +    this.bodyArmEdge = false;               // (bodyArmEdge) the body under an arm measured by the body alone (uBodyArm, CharBody)
++    this.napeFar = [1, 1];                  // (nape) its oval this much wider away from the light, longer down (uNapeFar)
++    this.hairHue = 0;                       // (hairShadeHue) the scene's hue in the hair's shades fitted to the hair's colour (0 as it is .. 1)
++    this.bounceFace = 1;                    // how much of the bounce rim a face takes (uBounceFace); 1 as the rest
++    this.faceGap = false;                   // (the hair's edge shade) a hole between two locks showing the face a gap (uFaceGap)
++    this.lightHome = false;                 // (lightHome) the light taken from the home camera, not the one moving (_homeVP)
 +    this.sideLightSoft = 0;                 // (sideLight) the band's inner edge softer on all but the hair (uLitSoft); 0 as the shade's
 +    this.sideLightHair = 0;                 // (sideLight) the share of a lock's width lit (uHairLit); 0 the whole band
 +    this.overLitSkip = false;               // (armSides, handOverHair) not on the ray toward the light (uOthLit)
@@ -5429,7 +5577,7 @@ index 0000000..3df26df
 +
 +  // local fork (the parts editor, docs/parts-editor.md): parts, the hand-made layers (app/parts-manual.json;
 +  // lighting-parts.js setOverrides)
-+  configure({ mode, rules, moment, style, depth, side, why, parts, order, size, nape, hair, hairLight, whole, both, bothW, bothTilt, bothSide, armTone, bothLitK, bothLitSoft, sideBoth, sideBothK, cloth, clothLight, lean, edgeHalf, direct, depthUsed, edgeFlat, edgeRows, drawPlan, drawPlanCode, armToneHue, armSides, handOverHair, propOverHair, bodyTone, propTone, faceTone, partsLite, compileAsync, rigAhead, shareShaders, neckFirstFrame, neckByLayer, sheerParts, armOverFar, armOverSeen, overLitSkip, sideLightHair, sideLightSoft, thinArm, armTopEdge, armAcross, neckColumn, readAsync, shadeOnce, cull, batch, bodyArmEdge, ears, setModels } = {}) {
++  configure({ mode, rules, moment, style, depth, side, why, parts, order, size, nape, hair, hairLight, hairHue, whole, both, bothW, bothTilt, bothSide, armTone, bothLitK, bothLitSoft, sideBoth, sideBothK, cloth, clothLight, edgeSkin, skinSoft, skinTone, lean, edgeHalf, direct, depthUsed, edgeFlat, edgeRows, drawPlan, drawPlanCode, armToneHue, armSides, handOverHair, propOverHair, bodyTone, propTone, faceTone, partsLite, compileAsync, rigAhead, shareShaders, neckFirstFrame, neckByLayer, sheerParts, armOverFar, armOverSeen, overLitSkip, sideLightHair, sideLightSoft, lightHome, bounceFace, faceGap, napeFar, thinArm, armTopEdge, armAcross, neckColumn, readAsync, shadeOnce, cull, batch, bodyArmEdge, ears, setModels } = {}) {
 +    // (local fork, 2026-12-10) setModels: the names of the models whose parts are set by hand, or null (all): the
 +    // others get no side shade, edge shade (nor its nape and hair edge) and no hand-set hair shade colour, the
 +    // background's light and shadow colours, rim and bounce as before (docs/languages-and-updates.md 8.3)
@@ -5466,6 +5614,11 @@ index 0000000..3df26df
 +    if (armOverSeen !== undefined) { this.armOverSeen = !!armOverSeen; this.cur = null; }
 +    if (sideLightHair !== undefined) { this.sideLightHair = clamp(Number(sideLightHair) || 0, 0, 1); this.cur = null; }
 +    if (sideLightSoft !== undefined) { this.sideLightSoft = clamp(Number(sideLightSoft) || 0, 0, 1); this.cur = null; }
++    if (lightHome !== undefined && this.lightHome !== !!lightHome) { this.lightHome = !!lightHome; this._readKey = ""; this.cur = null; }
++    if (hairHue !== undefined) this.hairHue = clamp(Number(hairHue), 0, 1) || 0;
++    if (bounceFace !== undefined) { this.bounceFace = clamp(Number.isFinite(+bounceFace) ? +bounceFace : 1, 0, 1); this.cur = null; }
++    if (faceGap !== undefined) { this.faceGap = !!faceGap; this.cur = null; }
++    if (napeFar !== undefined) this.napeFar = Array.isArray(napeFar) ? [0, 1].map((i) => clamp(Number(napeFar[i]) || 1, 1, 8)) : [1, 1];
 +    if (overLitSkip !== undefined) { this.overLitSkip = !!overLitSkip; this.cur = null; }
 +    if (ears !== undefined) { this.parts.ears = !!ears; this.cur = null; }
 +    if (thinArm !== undefined) { this.thinArm = Number(thinArm) || 0; this.cur = null; }
@@ -5489,6 +5642,10 @@ index 0000000..3df26df
 +    if (hairLight !== undefined) this.hairLight = clamp(Number(hairLight), 0, 1) || 0;
 +    if (hair !== undefined) this.hair = clamp(Number(hair), 0, 1) || 0;
 +    if (cloth !== undefined) this.cloth = Number.isFinite(+cloth) ? clamp(+cloth, 0, 1) : 1;
++    if (edgeSkin !== undefined) this.edgeSkin = Number.isFinite(+edgeSkin) ? clamp(+edgeSkin, 0, 1) : 1;
++    if (skinSoft !== undefined) this.skinSoft = clamp(Number(skinSoft), 0, 1) || 0;
++    if (skinTone !== undefined) this.skinTone = clamp(Number(skinTone), 0, 1) || 0;
++    this.parts.skinParts = this.edgeSkin < 0.999 || this.skinSoft > 0.001 || this.skinTone > 0.001;
 +    if (clothLight !== undefined) this.clothLight = Number.isFinite(+clothLight) ? clamp(+clothLight, 0, 1) : 1;
 +    if (nape !== undefined) this.nape = Math.max(0, Number(nape) || 0);
 +    if (parts !== undefined) { this.parts.setOverrides(parts); this.cur = null; }
@@ -5687,7 +5844,7 @@ index 0000000..3df26df
 +    const sc = R.scene, bg = sc.background, st = sc.session.stage;
 +    if (!bg.active || !bg.sprite) { this._readDrop(); this.read = null; this.stage = null; this._readKey = ""; return; }
 +    const cam = sc.camera.transform.worldPosition(), c = bg.color, q = (v) => Math.round(v * 20);
-+    const key = [st ? st.name : "", bg.sprite.id, q(c.r), q(c.g), q(c.b), q(cam.x), q(cam.y), q(cam.z)].join(",");
++    const key = [st ? st.name : "", bg.sprite.id, q(c.r), q(c.g), q(c.b), ...(this.lightHome ? [] : [q(cam.x), q(cam.y), q(cam.z)])].join(",");
 +    const now = performance.now(), gl = this.gl, of = `${st ? st.name : ""},${bg.sprite.id}`;
 +    // (readAsync) the read on its way: taken once the GPU has it, dropped when the background or the rules changed
 +    const W = this._readWait;
@@ -5708,7 +5865,7 @@ index 0000000..3df26df
 +    const aspect = R.size.w / R.size.h, h = 40, w = Math.max(8, Math.round(h * aspect));
 +    const t = this._target("Read", w, h, false);
 +    t.bind(); gl.clearColor(0, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT);
-+    R._drawList(R._backgroundItems(), frame);
++    R._drawList(R._backgroundItems(), this.lightHome ? { ...frame, globals: { ...frame.globals, ...this._homeView(R) } } : frame);
 +    t.bind();
 +    if (later) {
 +      const buf = gl.createBuffer();
@@ -5877,7 +6034,7 @@ index 0000000..3df26df
 +    const c = this.cur, now = performance.now(), aspect = R.size.w / Math.max(1, R.size.h);
 +    const k = 1 - Math.exp(-Math.min(0.25, (now - (this._charLast || now)) / 1000) / 0.6);
 +    this._charLast = now;
-+    const seen = new Set();
++    const seen = new Set(), home = this.lightHome ? this._homeView(R).unity_MatrixVP : null;
 +    // toward a point from `at`: the direction (lerped from `dir` by `t`) and the key
 +    const toward = (at, src, dir, t) => {
 +      if (!at || t < 0.001) return { dir, key: 0.5 };
@@ -5893,7 +6050,7 @@ index 0000000..3df26df
 +      seen.add(d);
 +      let L = this.chars.get(d);
 +      if (!L || now - L.at > CHAR_EVERY) {
-+        const geo = this._geoOf(it), box = this._boxOf(R, it, geo), at = box ? box.chest : null;
++        const geo = this._geoOf(it), box = this._boxOf(R, it, geo), at = box ? (home ? this._chestOf(it, R, geo, home) : box.chest) : null;
 +        const main = toward(at, c.src, c.dir, c.local);
 +        const x0 = toward(at, c.x0src, c.x0dir, c.x0point > 0.5 ? 1 : 0), x1 = toward(at, c.x1src, c.x1dir, c.x1point > 0.5 ? 1 : 0);
 +        const to = { dir: main.dir, key: main.key, xd: [x0.dir, x1.dir], xk: [x0.key, x1.key], geo };
@@ -5923,9 +6080,26 @@ index 0000000..3df26df
 +    for (const d of this.chars.keys()) if (!seen.has(d)) this.chars.delete(d);
 +  }
 +
-+  // a model point (x, y) on the screen (0..1 from the bottom left), or null
-+  _toScreen(R, M, x, y) {
-+    const V = R.vp;
++  // (lightHome) the camera as a stage opens with it: at the origin, straight ahead, not zoomed. The light belongs to
++  // the place, not to the picture: read from the background as the moving camera shows it, its direction went round
++  // and the shade with it as the camera went down to the feet and up again (000166, 10009, 2026-12-19); the characters'
++  // places toward a lamp likewise
++  _homeView(R) {
++    const c = R.scene.camera, P = mat4.perspective(c.defaultFov, R.size.w / Math.max(1, R.size.h), c.near, c.far), V = mat4.scale(1, 1, -1);
++    return { unity_MatrixVP: mat4.mul(P, V), unity_MatrixV: V, glstate_matrix_projection: P, _WorldSpaceCameraPos: [0, 0, 0] };
++  }
++
++  // (lightHome) a place of the home camera's picture (uv) on the background, where it is on the screen now
++  _srcNow(R, src) {
++    const t = this.lightHome && R.scene.background.spriteTransform;
++    if (!t) return src;
++    const z = t.localToWorld()[14], h = Math.tan(R.scene.camera.defaultFov * Math.PI / 360) * z, I = mat4.scale(1, 1, 1);
++    I[14] = z;
++    return (z > 0 && this._toScreen(R, I, (src[0] * 2 - 1) * h * R.size.w / Math.max(1, R.size.h), (src[1] * 2 - 1) * h)) || src;
++  }
++
++  // a model point (x, y) on the screen (0..1 from the bottom left; of the camera V: the one now), or null
++  _toScreen(R, M, x, y, V = R.vp) {
 +    const w = [M[0] * x + M[4] * y + M[12], M[1] * x + M[5] * y + M[13], M[2] * x + M[6] * y + M[14]];
 +    const cx = V[0] * w[0] + V[4] * w[1] + V[8] * w[2] + V[12], cy = V[1] * w[0] + V[5] * w[1] + V[9] * w[2] + V[13];
 +    const cw = V[3] * w[0] + V[7] * w[1] + V[11] * w[2] + V[15];
@@ -5993,6 +6167,11 @@ index 0000000..3df26df
 +    const cy = this._chinOf(it, y0, y1), chin = cy === null ? y1 - (y1 - y0) * 0.22 : cy;
 +    const body = cy === null ? null : this._bodyOf(it, cy - (y1 - y0) * 0.12, cy - (y1 - y0) * 0.04);
 +    return { x0, x1, y0, y1, chin, b0: body ? body[0] : NaN, b1: body ? body[1] : NaN };
++  }
++
++  // the chest of a shape (_geoOf; a quarter down from its top), by the camera V
++  _chestOf(it, R, g, V) {
++    return this._toScreen(R, it.ch.renderers[0].transform.localToWorld(), (g.x0 + g.x1) / 2, g.y1 - (g.y1 - g.y0) * 0.25, V);
 +  }
 +
 +  // a shape (_geoOf) on the screen now (the camera and the model's place of this frame): its chest (a quarter down
@@ -6132,7 +6311,7 @@ index 0000000..3df26df
 +    const c = this.cur, dirs = new Float32Array(16), keys = new Float32Array(8), ons = new Float32Array(8);
 +    const xd = new Float32Array(32), xk = new Float32Array(16);
 +    const sb = new Float32Array(16), sn = new Float32Array(16), sy = new Float32Array(8), sk = new Float32Array(8), ek = new Float32Array(8);
-+    const nx = new Float32Array(16), ny = new Float32Array(16), cx = new Float32Array(16), cy = new Float32Array(16), ax2 = new Float32Array(16), mx = new Float32Array(16), cs = new Float32Array(8).fill(1), hl = new Float32Array(8);
++    const nx = new Float32Array(16), ny = new Float32Array(16), cx = new Float32Array(16), cy = new Float32Array(16), ax2 = new Float32Array(16), mx = new Float32Array(16), cs = new Float32Array(8).fill(1), hl = new Float32Array(8), hh = new Float32Array(24);
 +    // (both) the two passes' directions and widths (FS_PARTS uBothW), this.bothU
 +    const bdA = new Float32Array(16), bdB = new Float32Array(16), bwA = new Float32Array(8).fill(1), bwB = new Float32Array(8).fill(1);
 +    const both = this._both(), blend = this._blend(), br = new Float32Array(8).fill(1), bm = new Float32Array(8).fill(1);
@@ -6144,6 +6323,8 @@ index 0000000..3df26df
 +      const flat = (!this.whole && d && V.whole && V.whole.get(d))   // (whole) only the whole layer: no side or edge shade
 +        || !!(d && this.setModels && !(d.ch && this.setModels.has(d.ch.name)));   // (setModels) not set by hand: the same
 +      hl[k] = d && V.hairL ? V.hairL.get(d) || 0 : 0;
++      const hc = this.hairHue > 0 && d && V.hairC ? V.hairC.get(d) : null;
++      hh.set(hc ? hairShadeHue(c.shadeHue, hc.base, hc.tone, c.depth, this.hairHue) : c.shadeHue, k * 3);
 +      const dir = L ? L.dir : c.dir;
 +      dirs[k * 2] = dir[0]; dirs[k * 2 + 1] = dir[1];
 +      if (both || blend || sideLit) {
@@ -6201,7 +6382,7 @@ index 0000000..3df26df
 +    return { "uBothW[0]": { v1: new Float32Array(8).fill(1) }, "uBothR[0]": { v1: br }, "uBothM[0]": { v1: bm }, "uDirs[0]": { v2: dirs }, "uKeys[0]": { v1: keys }, "uOn[0]": { v1: ons }, "uXDirs[0]": { v2: xd },
 +             "uXKeys[0]": { v1: xk }, "uSideB[0]": { v2: sb }, "uSideN[0]": { v2: sn }, "uSideY[0]": { v1: sy },
 +             "uSideK[0]": { v1: sk }, "uEdgeK[0]": { v1: ek },
-+             "uNeckX[0]": { v2: nx }, "uNeckY[0]": { v2: ny }, "uMidX[0]": { v2: mx }, "uCharS[0]": { v1: cs }, "uHairL[0]": { v1: hl } };
++             "uNeckX[0]": { v2: nx }, "uNeckY[0]": { v2: ny }, "uMidX[0]": { v2: mx }, "uCharS[0]": { v1: cs }, "uHairL[0]": { v1: hl }, "uHairHue[0]": { v3: hh } };
 +  }
 +
 +  // the characters (all of them) into the mask target: their silhouette for the rays and for the direct list; with
@@ -6259,13 +6440,13 @@ index 0000000..3df26df
 +                      uNormR0: h * NORM_R, uEdge: c.edge, uEdgeW0: h * c.edgeW,
 +                      uEdgeStep: c.edgeStep, uEdgeDeep0: h * c.edgeDeep,
 +                      uEdgeSlope: c.edgeSlope, uSlope: c.slope, uPaintSide: c.paintSide,
-+                      uSideSoft0: h * 0.004, uOrdAll: this.order === "layer" ? 0 : 1, uEdgeShadeW0: h * c.edgeShadeW, uEdgeGap0: [h * EDGE_GAP[0], h * EDGE_GAP[1]], uEdgeSide: field ? c.edgeShadeSide : c.edgeShadeSide > 2.5 ? 1 : c.edgeShadeSide > 1.5 ? 0 : c.edgeShadeSide || 0,
++                      uSideSoft0: h * 0.004, uOrdAll: this.order === "layer" ? 0 : 1, uFaceGap: this.faceGap ? 1 : 0, uNapeFar: this.napeFar, uEdgeShadeW0: h * c.edgeShadeW, uEdgeGap0: [h * EDGE_GAP[0], h * EDGE_GAP[1]], uEdgeSide: field ? c.edgeShadeSide : c.edgeShadeSide > 2.5 ? 1 : c.edgeShadeSide > 1.5 ? 0 : c.edgeShadeSide || 0,
 +                      uWideOn: V.wide ? 1 : 0, uWideS: V.wideS || [1, 1],
 +                      uWideSize: V.wide ? [V.wide.width, V.wide.height] : [1, 1],
 +                      uCharOn: V.cwide ? 1 : 0, "uTileW[0]": { v4: V.tileW || new Float32Array(32) },
 +                      "uTileA[0]": { v4: V.tileA || new Float32Array(32) },
 +                      uFieldSize: V.cwide ? [V.cwide.width, V.cwide.height] : V.wide ? [V.wide.width, V.wide.height] : [1, 1],
-+                      uNeckOn: neck ? 1 : 0, uNape: this._sideLit() ? 0 : this.nape, uNapeBand: this._split() ? 1 : 0, uBothPass: 0, uFlatOn: 0, uFlatB: 1, uRowOn: 0, uRowSize: [1, 1], uArmSide: this.armSides ? 1 : 0, uOthFar: this.armOverFar ? 1 : 0, uOthSeen: this.armOverSeen ? 1 : 0, uOthLit: this.overLitSkip ? 1 : 0, uHairLit: this._sideLit() ? this.sideLightHair : 0, uLitSoft: litSoft, uThinArm: this.thinArm, uArmTop: this.armTopEdge ? 1 : 0, uBodyArm: this.bodyArmEdge && V.cbody ? 1 : 0, uHandHair: (this.handOverHair ? 1 : 0) + (this.propOverHair ? 2 : 0), uBothLitK: this.bothLitK, uBothLitSoft: this.bothLitSoft, uEdgeHair: this.hair, uHairLight: this.hairLight, uEdgeCloth: this.cloth, uClothLight: this.clothLight, ...cu };
++                      uNeckOn: neck ? 1 : 0, uEdgeSkin: this._sideLit() ? 1 : this.edgeSkin, uSkinSoft: this._sideLit() ? 0 : this.skinSoft, uSkinTone: this._sideLit() ? 0 : this.skinTone, uNape: this._sideLit() ? 0 : this.nape, uNapeBand: this._split() ? 1 : 0, uBothPass: 0, uFlatOn: 0, uFlatB: 1, uRowOn: 0, uRowSize: [1, 1], uArmSide: this.armSides ? 1 : 0, uOthFar: this.armOverFar ? 1 : 0, uOthSeen: this.armOverSeen ? 1 : 0, uOthLit: this.overLitSkip ? 1 : 0, uHairLit: this._sideLit() ? this.sideLightHair : 0, uLitSoft: litSoft, uThinArm: this.thinArm, uArmTop: this.armTopEdge ? 1 : 0, uBodyArm: this.bodyArmEdge && V.cbody ? 1 : 0, uHandHair: (this.handOverHair ? 1 : 0) + (this.propOverHair ? 2 : 0), uBothLitK: this.bothLitK, uBothLitSoft: this.bothLitSoft, uEdgeHair: this.hair, uHairLight: this.hairLight, uEdgeCloth: this.cloth, uClothLight: this.clothLight, ...cu };
 +    const pt = V && [["uInfo", V.info], ["uTone", V.tone], ["uPaint", V.paint], ["uBase", V.base], ["uNorm", V.depth],
 +                     ["uSoft", c.edge > 0.001 ? this._soft(R, V.info) : V.info], ["uWide", V.wide || V.info],
 +                     ["uField", field || V.info], ["uNeckM", neck || V.info], ["uCWide", V.cwide || V.info], ["uCBody", V.cbody || V.cwide || V.info]];
@@ -6333,7 +6514,7 @@ index 0000000..3df26df
 +                                           "uXRim[0]": { v3: new Float32Array([...c.x0rim, ...c.x1rim]) },
 +                                           "uXAmt[0]": { v1: new Float32Array([c.x0amt, c.x1amt]) },
 +                                           "uXG[0]": { v2: new Float32Array([...c.x0dir, ...c.x1dir]) },
-+                                           uBounce: c.bounce, uBounceW: h * c.bounceW * sk,
++                                           uBounce: c.bounce, uBounceW: h * c.bounceW * sk, uBounceFace: this.bounceFace,
 +                                           uEnvL: c.envL, uEnvR: c.envR, uEnvT: c.envT, uEnvB: c.envB },
 +                 [["uMask", mask], ["uNorm", V ? V.depth : mask]], [gl.ONE_MINUS_DST_COLOR, gl.ONE]);
 +  }
@@ -6396,7 +6577,7 @@ index 0000000..3df26df
 +    gl.clearColor(0, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT);
 +    R._drawList(R._backgroundItems(), frame);
 +    const thr = clamp(this.read.peak - 0.22, 0.45, 0.9);
-+    this._pass(this.progs.rays, raysT, { uSrc: c.src, uThresh: thr, uLen: 0.55 }, [["uBg", bgT]], null);
++    this._pass(this.progs.rays, raysT, { uSrc: this._srcNow(R, c.src), uThresh: thr, uLen: 0.55 }, [["uBg", bgT]], null);
 +    this._pass(this.progs.raysAdd, R.rt.color, { uColor: c.rim, uAmount: c.rays }, [["uRays", raysT], ["uMask", mask]],
 +               [gl.ONE, gl.ONE]);
 +  }
@@ -7358,15 +7539,15 @@ index 0000000..0357c32
 +});
 diff --git a/tests/unit/lighting.test.mjs b/tests/unit/lighting.test.mjs
 new file mode 100644
-index 0000000..bb60a3f
+index 0000000..37c268a
 --- /dev/null
 +++ b/tests/unit/lighting.test.mjs
-@@ -0,0 +1,146 @@
+@@ -0,0 +1,162 @@
 +// local fork: the scene lighting: the background read, the light of a stage from the rules
 +import test from "node:test";
 +import assert from "node:assert/strict";
 +import { PartsView } from "../../src/story/lighting-parts.js";
-+import { analyzeBackground, resolveStage, DEFAULT_PRESET, StoryLighting, neckColumnOf } from "../../src/story/lighting.js";
++import { analyzeBackground, resolveStage, DEFAULT_PRESET, StoryLighting, neckColumnOf, hairShadeHue } from "../../src/story/lighting.js";
 +
 +const image = (w, h, f) => {
 +  const px = new Uint8Array(w * h * 4);
@@ -7507,6 +7688,22 @@ index 0000000..bb60a3f
 +  assert.deepEqual(ups, [[6, 7, 8, 0, 1, 2], [0, 1, 2, 6, 7, 8]]);
 +  assert.deepEqual(draws, [6, 6, 6]);
 +  assert.equal(P._batchOf(d, { maps: [{}] }), null);        // baked normals: one by one
++});
++
++test("the shade's hue on hair: turned toward a colourful hair's own only where the scene's goes against it", () => {
++  const mul = (b, t, h) => b.map((v, i) => v * t[i] * h[i]);
++  const lum = (c) => 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
++  const orange = [1.0, 0.86, 0.66], blue = [0.8, 0.9, 1.1];
++  const hair = [0.55, 0.72, 0.88], tone = [0.82, 0.82, 0.92];   // a light blue hair (豊川 祥子's)
++  const was = mul(hair, tone, orange), now = mul(hair, tone, hairShadeHue(orange, hair, tone));
++  assert.ok(now[2] - now[0] > 2 * Math.max(was[2] - was[0], 0.01), "its blue back");
++  assert.ok(Math.abs(lum(now) / lum(was) - 1) < 0.02, "as dark as it was");
++  assert.deepEqual(hairShadeHue(blue, hair, tone), blue, "the two together: as it was");
++  assert.deepEqual(hairShadeHue(orange, [0.5, 0.5, 0.5], tone), orange, "a hair of no colour: as it was");
++  assert.deepEqual(hairShadeHue(orange, hair, tone, 1, 0), orange, "off");
++  for (const c of [[1, 0.9, 0.6], [0.02, 0.02, 0.05], [0, 0, 0], [0.3, 0.1, 0.5]]) {
++    for (const v of hairShadeHue(orange, c, tone)) assert.ok(Number.isFinite(v) && v >= 0);
++  }
 +});
 diff --git a/tests/unit/story-renderer.test.mjs b/tests/unit/story-renderer.test.mjs
 index 3a2e7f8..cbe564c 100644

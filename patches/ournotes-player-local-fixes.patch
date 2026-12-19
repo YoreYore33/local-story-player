@@ -3601,10 +3601,10 @@ index 0000000..63fee25
 +};
 diff --git a/src/story/lighting.js b/src/story/lighting.js
 new file mode 100644
-index 0000000..f5b49f5
+index 0000000..3df26df
 --- /dev/null
 +++ b/src/story/lighting.js
-@@ -0,0 +1,2785 @@
+@@ -0,0 +1,2796 @@
 +import { UnityProgram } from "../engine/glsl.js";
 +import { untracked } from "../engine/gltrack.js";
 +import { GLTarget } from "../engine/texture.js";
@@ -3783,6 +3783,11 @@ index 0000000..f5b49f5
 +// wide as the band, hanging before the ear, had been lit all over from the ear's top down, no shade on it, its upper
 +// end cut straight (汐見 蛍 live_01, the user's, 2026-12-19)
 +uniform float uHairLit;
++// (sideLightSoft: the bands lit, sideLight) the inner edge of the band on all but the hair (0, 5, 8) softer: 0 as the
++// shade's, 1 fading all over the band. The band's half as far in as it was (litSoftW: wider as it is softer). The
++// user's, 2026-12-19: the edge too crisp on the clothes and the skin
++uniform float uLitSoft;
++float litSoftOf(float lay) { return abs(lay) < 0.5 || abs(lay - 5.0) < 0.5 || abs(lay - 8.0) < 0.5 ? 0.0 : uLitSoft; }
 +uniform float uOthLit;   // (overLitSkip) the ray toward the light (gLitRay) not ending its part where the other begins
 +// (rayHit) this ray toward the light: the outline toward it (the lit half of a narrow part, bandAt), not the band's
 +bool gLitRay = false;  // (armOverSeen) past the other arm, this one looked for between the last two steps (rayHit)   // (armOverFar) the other arm's start an outline only on the figure's far side (farW)
@@ -4438,6 +4443,8 @@ index 0000000..f5b49f5
 +    if (!same && top >= 0.0) lay = top;
 +    // (the neck is the body in the info, lighting-parts.js: the body's edge shade goes on over it, no seam)
 +    float layE = lay;
++    float lSoft = litSoftOf(lay);
++    uEdgeShadeW *= 1.0 + lSoft * (0.16 + 0.64 * lSoft);
 +    if (abs(layE) < 0.5 || abs(layE - 5.0) < 0.5 || abs(layE - 8.0) < 0.5)
 +      hairK = uEdgeHair * (uHairL[k] > 0.0 ? mix(1.0, uHairLight, smoothstep(62.0, 76.0, uHairL[k])) : 1.0);
 +    else if (uEdgeCloth < 0.999 || uClothLight < 0.999) {
@@ -4451,13 +4458,14 @@ index 0000000..f5b49f5
 +      // (uNapeBand) the back hair by the neck soft (g, smoothed, no threshold): with the thin bands of both sides
 +      // nothing met its oval, its outline stood out (ユーザー「楕円の輪郭が明確…ぼかしてごまかしたい」)
 +      vec4 SM = eSmAt(me.g, layerOf(me.b));
-+      float band = smoothstep(0.25, 0.55, SM.r);
++      vec2 thr = vec2(0.25 - 0.1 * lSoft, 0.55 + 0.45 * lSoft);
++      float band = smoothstep(thr.x, thr.y, SM.r);
 +      // (both, uBothLitK / uBothLitSoft) the far side's band (a) and the lit side's (b) apart, the lit side's lighter
 +      // or softer (ユーザー「弱い片側の服の影ぼかすか、少し薄く」); on the hair too since 2026-12-15 (ユーザー「それを髪にも」);
 +      // (sideBoth) the lit side's by this character's share of it (uBothR)
 +      if (uNapeBand > 0.5)
-+        band = max(smoothstep(0.25, 0.55, SM.a),
-+                   uBothR[k] * uBothLitK * smoothstep(0.25 - 0.25 * uBothLitSoft, 0.55 + 0.35 * uBothLitSoft, SM.b));
++        band = max(smoothstep(thr.x, thr.y, SM.a),
++                   uBothR[k] * uBothLitK * smoothstep(min(thr.x, 0.25 - 0.25 * uBothLitSoft), max(thr.y, 0.55 + 0.35 * uBothLitSoft), SM.b));
 +      eshade = uEdgeK[k] * max(band, uNapeBand > 0.5 ? SM.g : 0.0);
 +#ifndef PARTS_LIT
 +    } else if (uEdgeK[k] > 0.001 && abs(layE - 2.0) > 0.5) {
@@ -4467,7 +4475,7 @@ index 0000000..f5b49f5
 +      // so a band along the outline as wide everywhere, a corner's from the corner. A layer in front counts as this one
 +      // (the back hair goes on behind the body), one behind not (the body's edge over the back hair): the body and the
 +      // back hair each shaded along their own outline. The steps' start jittered per pixel (no stairs)
-+      float near = 0.0, away = 1.0, lo = 0.45, rowE = -1.0;
++      float near = 0.0, away = 1.0, lo = mix(0.45, 1.0, lSoft), rowE = -1.0;
 +      float fv = 0.0;
 +      if (uEdgeSide > 1.5 && uEPass < 2.5) {
 +        // or (uEdgeSide 2) by the true distance to this layer's outline (the nearest of its edge pixels, jump-flooded
@@ -5367,6 +5375,7 @@ index 0000000..f5b49f5
 +    this.neckColumn = false;                // the neck's box to where it widens into the shoulders (_neckColumn)
 +    this.armTopEdge = false;                // (armTopEdge) an arm's top lying across the body no outline (uArmTop)
 +    this.bodyArmEdge = false;               // (bodyArmEdge) the body under an arm measured by the body alone (uBodyArm, CharBody)
++    this.sideLightSoft = 0;                 // (sideLight) the band's inner edge softer on all but the hair (uLitSoft); 0 as the shade's
 +    this.sideLightHair = 0;                 // (sideLight) the share of a lock's width lit (uHairLit); 0 the whole band
 +    this.overLitSkip = false;               // (armSides, handOverHair) not on the ray toward the light (uOthLit)
 +    this.armOverSeen = false;               // (armSides) the arm looked for past the other between the last steps (uOthSeen)
@@ -5420,7 +5429,7 @@ index 0000000..f5b49f5
 +
 +  // local fork (the parts editor, docs/parts-editor.md): parts, the hand-made layers (app/parts-manual.json;
 +  // lighting-parts.js setOverrides)
-+  configure({ mode, rules, moment, style, depth, side, why, parts, order, size, nape, hair, hairLight, whole, both, bothW, bothTilt, bothSide, armTone, bothLitK, bothLitSoft, sideBoth, sideBothK, cloth, clothLight, lean, edgeHalf, direct, depthUsed, edgeFlat, edgeRows, drawPlan, drawPlanCode, armToneHue, armSides, handOverHair, propOverHair, bodyTone, propTone, faceTone, partsLite, compileAsync, rigAhead, shareShaders, neckFirstFrame, neckByLayer, sheerParts, armOverFar, armOverSeen, overLitSkip, sideLightHair, thinArm, armTopEdge, armAcross, neckColumn, readAsync, shadeOnce, cull, batch, bodyArmEdge, ears, setModels } = {}) {
++  configure({ mode, rules, moment, style, depth, side, why, parts, order, size, nape, hair, hairLight, whole, both, bothW, bothTilt, bothSide, armTone, bothLitK, bothLitSoft, sideBoth, sideBothK, cloth, clothLight, lean, edgeHalf, direct, depthUsed, edgeFlat, edgeRows, drawPlan, drawPlanCode, armToneHue, armSides, handOverHair, propOverHair, bodyTone, propTone, faceTone, partsLite, compileAsync, rigAhead, shareShaders, neckFirstFrame, neckByLayer, sheerParts, armOverFar, armOverSeen, overLitSkip, sideLightHair, sideLightSoft, thinArm, armTopEdge, armAcross, neckColumn, readAsync, shadeOnce, cull, batch, bodyArmEdge, ears, setModels } = {}) {
 +    // (local fork, 2026-12-10) setModels: the names of the models whose parts are set by hand, or null (all): the
 +    // others get no side shade, edge shade (nor its nape and hair edge) and no hand-set hair shade colour, the
 +    // background's light and shadow colours, rim and bounce as before (docs/languages-and-updates.md 8.3)
@@ -5456,6 +5465,7 @@ index 0000000..f5b49f5
 +    if (armOverFar !== undefined) { this.armOverFar = !!armOverFar; this.cur = null; }
 +    if (armOverSeen !== undefined) { this.armOverSeen = !!armOverSeen; this.cur = null; }
 +    if (sideLightHair !== undefined) { this.sideLightHair = clamp(Number(sideLightHair) || 0, 0, 1); this.cur = null; }
++    if (sideLightSoft !== undefined) { this.sideLightSoft = clamp(Number(sideLightSoft) || 0, 0, 1); this.cur = null; }
 +    if (overLitSkip !== undefined) { this.overLitSkip = !!overLitSkip; this.cur = null; }
 +    if (ears !== undefined) { this.parts.ears = !!ears; this.cur = null; }
 +    if (thinArm !== undefined) { this.thinArm = Number(thinArm) || 0; this.cur = null; }
@@ -6239,7 +6249,8 @@ index 0000000..f5b49f5
 +    // shade is every figure's in one target, its smoothing within each figure, so the first group's is the others' too
 +    // (worked out for each of them again: 18 ms a group, 10020's masquerade)
 +    const share = this.shadeOnce && V && !this.why && !this.edgeFlat, once = share && this._once && this._once.V === V ? this._once : null;
-+    const field = once ? once.field : V && V.wide && c.edgeShade > 0.001 && c.edgeShadeSide > 1.5 ? this._edgeField(V, bw * (this._both() ? 1 + this.bothTilt : 1)) : null;
++    const litSoft = this._sideLit() ? this.sideLightSoft : 0;
++    const field = once ? once.field : V && V.wide && c.edgeShade > 0.001 && c.edgeShadeSide > 1.5 ? this._edgeField(V, bw * (this._both() ? 1 + this.bothTilt : 1) * (1 + litSoft * (0.16 + 0.64 * litSoft))) : null;
 +    // the neck's shape (FS_PARTS neckKeep: no shade computed on it)
 +    const neck = V && V.neck ? V.neck : null;
 +    const pu = V && { uPx: px, uDir: c.dir, uCast0: h * c.cast, uEps: 0.5 / (V.order + 1),
@@ -6254,7 +6265,7 @@ index 0000000..f5b49f5
 +                      uCharOn: V.cwide ? 1 : 0, "uTileW[0]": { v4: V.tileW || new Float32Array(32) },
 +                      "uTileA[0]": { v4: V.tileA || new Float32Array(32) },
 +                      uFieldSize: V.cwide ? [V.cwide.width, V.cwide.height] : V.wide ? [V.wide.width, V.wide.height] : [1, 1],
-+                      uNeckOn: neck ? 1 : 0, uNape: this._sideLit() ? 0 : this.nape, uNapeBand: this._split() ? 1 : 0, uBothPass: 0, uFlatOn: 0, uFlatB: 1, uRowOn: 0, uRowSize: [1, 1], uArmSide: this.armSides ? 1 : 0, uOthFar: this.armOverFar ? 1 : 0, uOthSeen: this.armOverSeen ? 1 : 0, uOthLit: this.overLitSkip ? 1 : 0, uHairLit: this._sideLit() ? this.sideLightHair : 0, uThinArm: this.thinArm, uArmTop: this.armTopEdge ? 1 : 0, uBodyArm: this.bodyArmEdge && V.cbody ? 1 : 0, uHandHair: (this.handOverHair ? 1 : 0) + (this.propOverHair ? 2 : 0), uBothLitK: this.bothLitK, uBothLitSoft: this.bothLitSoft, uEdgeHair: this.hair, uHairLight: this.hairLight, uEdgeCloth: this.cloth, uClothLight: this.clothLight, ...cu };
++                      uNeckOn: neck ? 1 : 0, uNape: this._sideLit() ? 0 : this.nape, uNapeBand: this._split() ? 1 : 0, uBothPass: 0, uFlatOn: 0, uFlatB: 1, uRowOn: 0, uRowSize: [1, 1], uArmSide: this.armSides ? 1 : 0, uOthFar: this.armOverFar ? 1 : 0, uOthSeen: this.armOverSeen ? 1 : 0, uOthLit: this.overLitSkip ? 1 : 0, uHairLit: this._sideLit() ? this.sideLightHair : 0, uLitSoft: litSoft, uThinArm: this.thinArm, uArmTop: this.armTopEdge ? 1 : 0, uBodyArm: this.bodyArmEdge && V.cbody ? 1 : 0, uHandHair: (this.handOverHair ? 1 : 0) + (this.propOverHair ? 2 : 0), uBothLitK: this.bothLitK, uBothLitSoft: this.bothLitSoft, uEdgeHair: this.hair, uHairLight: this.hairLight, uEdgeCloth: this.cloth, uClothLight: this.clothLight, ...cu };
 +    const pt = V && [["uInfo", V.info], ["uTone", V.tone], ["uPaint", V.paint], ["uBase", V.base], ["uNorm", V.depth],
 +                     ["uSoft", c.edge > 0.001 ? this._soft(R, V.info) : V.info], ["uWide", V.wide || V.info],
 +                     ["uField", field || V.info], ["uNeckM", neck || V.info], ["uCWide", V.cwide || V.info], ["uCBody", V.cbody || V.cwide || V.info]];

@@ -602,10 +602,18 @@ index 559f7f4..6d54d28 100644
      const tmp = liveComp(rec, "TextMeshProUGUI");
      if (tmp) n.tmp = { m_Enabled: !!tmp.m_Enabled };
 diff --git a/src/live2d/character.js b/src/live2d/character.js
-index 75b412b..bdf671c 100644
+index 75b412b..69bdb79 100644
 --- a/src/live2d/character.js
 +++ b/src/live2d/character.js
-@@ -173,6 +173,7 @@ export class Live2DCharacter {
+@@ -160,6 +160,7 @@ export class Live2DCharacter {
+     this.multiplyTexture = { texture: null, uv: { x: 1, y: 1, z: 0, w: 0 }, intensity: 0.3, amplitude: { x: 0, y: 0 },
+                              frequency: 0.5 };
+ 
++    this.share = null;                  // local fork: its updates in a worker (core-share.js)
+     this.model = { ignore: false, wasJustEnabled: false, lastTick: -1, didExecute: false, dyn: null };
+     this._initRender(assets, comp("CubismRenderController"));
+     this._initMasks();
+@@ -173,6 +174,7 @@ export class Live2DCharacter {
      const opt = (id) => (this.params.index.has(id) ? this.params.idx(id) : -1);
      this.mouthForm = opt("ParamMouthForm");
      this.angleXParam = opt("ParamAngleX");
@@ -613,7 +621,7 @@ index 75b412b..bdf671c 100644
      this.bodyAngleXParam = opt("ParamBodyAngleX");
      this.bodyAngleXAddParam = opt("ParamBodyAngleXAdd");
      this.eyeBallXParam = opt("ParamEyeBallX");
-@@ -195,7 +196,8 @@ export class Live2DCharacter {
+@@ -195,7 +197,8 @@ export class Live2DCharacter {
      this.breathEnabled = true;                     // _playingHarmonicMotion
      // Live2DCharacter _isOverrideRotate, _isAdditiveOverrideRotate, _angleX, _bodyAngleX and the additive amounts
      // applied last (_appliedAdditiveAngleX, _appliedAdditiveBodyAngleX); the controller's angle tweens
@@ -623,7 +631,83 @@ index 75b412b..bdf671c 100644
      // _isLookEnabled, _lookX, _lookY, _originalLookX, _originalLookY; the controller's look tweens
      this.look = { enabled: false, x: 0, y: 0, ox: 0, oy: 0, tweens: [] };
      // SetPendingMotion / SetPendingExpression / SetPendingParameterLoop: requests made while paused
-@@ -717,7 +719,10 @@ export class Live2DCharacter {
+@@ -214,9 +217,65 @@ export class Live2DCharacter {
+ 
+   // ------------------------------------------------------------------------------------------------ CubismModel
+   _execute() {                          // CubismTaskableModel.Execute
++    const sh = this.share;
++    if (!sh) { this._run(this.params.value, this.parts); return; }
++    // local fork (core-share.js): in a worker where its results may wait for the next step, else here
++    if (sh.asked) this.updateHere();
++    const now = { params: this.params.value.slice(), parts: this.parts.slice() };
++    if (!this.model.wasJustEnabled && this.model.dyn && sh.last && sh.of.takes(sh)) {
++      sh.of.ask(this, sh.away ? null : sh.last, now);
++      sh.away = true;
++      this.model.didExecute = true;
++    } else {
++      if (sh.away) this._bring(sh.last);
++      this._run(now.params, now.parts);
++    }
++    sh.last = now;
++  }
++
++  // local fork: the Core here brought to the inputs of the last update, a worker's
++  _bring({ params, parts }) {
++    const core = this.core;
++    core.parameters.values.set(params);
++    core.parts.opacities.set(parts);
++    core.update();
++    core.resetDynamicFlags();
++    this.share.away = false;
++  }
++
++  // local fork: the update asked of a worker made here after all (its results needed at once, or the worker failed)
++  updateHere() {
++    const sh = this.share, { now, prev } = sh.asked;
++    sh.asked = null;
++    this._bring(prev);
++    this._run(now.params, now.parts);
++  }
++
++  // local fork: a worker's results taken as _run takes the Core's
++  takeShared(r) {
++    const d = this.core.drawables, n = d.count, dyn = this.model.dyn;
++    this.share.asked = null;
++    let k = 0;
++    for (let i = 0; i < n; i++) {
++      const fl = r.flags[i];
++      dyn.flags[i] = fl;
++      dyn.opacity[i] = r.opacity[i];
++      dyn.renderOrder[i] = r.renderOrder[i];
++      if (fl & CUBISM.VERTEX_POSITIONS_DID_CHANGE) {
++        const len = d.vertexPositions[i].length;
++        dyn.pos[i] = r.pos.slice(k, k + len);                 // (a copy: a part kept long would keep all of `pos`)
++        k += len;
++        if (fl & CUBISM.BLEND_COLOR_DID_CHANGE) dyn.screen[i] = [r.screen[i * 4], r.screen[i * 4 + 1], r.screen[i * 4 + 2], r.screen[i * 4 + 3]];
++      }
++    }
++    this.core.parameters.values.set(r.params);                // (read by _modelOnUpdate)
++    d.opacities.set(r.opacity);
++  }
++
++  _run(params, parts) {
+     const core = this.core, d = core.drawables;
+-    core.parameters.values.set(this.params.value);
+-    core.parts.opacities.set(this.parts);
++    core.parameters.values.set(params);
++    core.parts.opacities.set(parts);
+     core.update();
+     const n = d.count;
+     const dyn = this.model.dyn || { flags: new Uint8Array(n), opacity: new Float32Array(n),
+@@ -261,6 +320,7 @@ export class Live2DCharacter {
+   _modelOnUpdate() {
+     const m = this.model;
+     if (m.wasJustEnabled || !m.didExecute) return;
++    if (this.share && this.share.asked) this.updateHere();    // local fork: not settled (a step of the loader's)
+     this.params.value.set(this.core.parameters.values);
+     this.store.restore();
+     this._onDynamicDrawableData(m.dyn);
+@@ -717,7 +777,10 @@ export class Live2DCharacter {
          v = 0; break;
        case 3: {
          const t = F(F(B.ut - B.ss) / B.opening);
@@ -635,7 +719,7 @@ index 75b412b..bdf671c 100644
          break;
        }
        default: v = 0;
-@@ -823,6 +828,8 @@ export class Live2DCharacter {
+@@ -823,6 +886,8 @@ export class Live2DCharacter {
    _restoreAdditiveOverrideAngles() {
      const A = this.angle, v = this.params.value, ax = this.angleXParam, bx = this.bodyAngleXParam;
      if (A.appliedX !== 0 && ax >= 0) { this._setParam(ax, F(v[ax] - A.appliedX)); A.appliedX = 0; }
@@ -644,7 +728,7 @@ index 75b412b..bdf671c 100644
      if (this.bodyAngleXAddParam < 0) {
        if (A.appliedBodyX === 0 || bx < 0) return;
        this._setParam(bx, F(v[bx] - A.appliedBodyX));
-@@ -834,14 +841,17 @@ export class Live2DCharacter {
+@@ -834,14 +899,17 @@ export class Live2DCharacter {
      const A = this.angle, v = this.params.value;
      const ax = this.angleXParam, bx = this.bodyAngleXParam, add = this.bodyAngleXAddParam;
      if (!A.override) return;
@@ -662,7 +746,7 @@ index 75b412b..bdf671c 100644
      if (add < 0) {
        if (bx < 0) return;
        A.appliedBodyX = A.bodyX;
-@@ -864,7 +874,7 @@ export class Live2DCharacter {
+@@ -864,7 +932,7 @@ export class Live2DCharacter {
      if (A.override === value) return;
      if (!value) {
        if (A.additive) this._restoreAdditiveOverrideAngles();
@@ -671,7 +755,7 @@ index 75b412b..bdf671c 100644
      }
      A.override = value;
    }
-@@ -905,6 +915,9 @@ export class Live2DCharacter {
+@@ -905,6 +973,9 @@ export class Live2DCharacter {
      if (this.mouthControllerEnabled) for (const i of this.mouthDestinations) P.override(i, this.mouthOpening, 1);   // 500
      if (this.motionSync) this.motionSync.lateUpdate();             // 501
      this._harmonicUpdate();                                        // 600
@@ -681,7 +765,7 @@ index 75b412b..bdf671c 100644
      if (!this.pausing) this.lip.managedLateUpdate(P, this.mouthOpenY, this.mouthForm);   // 799 (AdvLipSyncLateApplier)
      if (this.physics) this.physics.evaluate(this.loop.deltaTime); // 800
      this._renderLateUpdate();                                      // 10000
-@@ -1201,6 +1214,15 @@ export class Live2DCharacter {
+@@ -1201,6 +1272,15 @@ export class Live2DCharacter {
    }
  
    // Live2DCharacter.SetEyeBlinkEnabled (while stopped, the state restored by the stop's end)
@@ -697,7 +781,7 @@ index 75b412b..bdf671c 100644
    setEyeBlinkEnabled(flag) {
      if (this.eyeBlinkStop.stopped) { this.eyeBlinkStop.wasAuto = flag; return; }
      this.isAutoEyeBlinking = flag;
-@@ -1214,7 +1236,7 @@ export class Live2DCharacter {
+@@ -1214,7 +1294,7 @@ export class Live2DCharacter {
      const A = this.angle;
      if (A.additive !== isAdditive) {
        if (A.additive) this._restoreAdditiveOverrideAngles();
@@ -706,7 +790,7 @@ index 75b412b..bdf671c 100644
        A.additive = isAdditive;
      }
      this._setOverrideRotate(flag);
-@@ -1224,6 +1246,18 @@ export class Live2DCharacter {
+@@ -1224,6 +1304,18 @@ export class Live2DCharacter {
    get bodyAngleX() { return this.angle.bodyX; }
    setAngleX(v) { this.angle.x = F(v); }
    setBodyAngleX(v) { this.angle.bodyX = F(v); }
@@ -725,11 +809,248 @@ index 75b412b..bdf671c 100644
  
    // Live2DCharacterController.SmoothRotateToAngle: DOTween.To on the angle and body angle (from their values when
    // the tweens start) with the ease; a running rotation is killed first (RefreshAngleCancellationToken). Resolves
+@@ -1329,7 +1421,10 @@ export class Live2DCharacter {
+     this._killTweens(this.look);
+     this.alive = false;
+     try { if (this.motionSync) this.motionSync.dispose(); }
+-    finally { this.core.release(); }
++    finally {
++      if (this.share) this.share.of.remove(this);             // local fork
++      this.core.release();
++    }
+   }
+ }
+ 
+diff --git a/src/live2d/core-share.js b/src/live2d/core-share.js
+new file mode 100644
+index 0000000..012f24b
+--- /dev/null
++++ b/src/live2d/core-share.js
+@@ -0,0 +1,205 @@
++// local fork (2026-12-19): the Cubism Core's update of a story's characters worked out in workers (session option
++// coreWorkers), not on the page's thread. Five figures took it some 13 ms a step, the most of what kept a frame from
++// 1/30 s (docs/lighting.md, the masquerade).
++//
++// A step's update is read by the next step's Update phase only (character.js _modelOnUpdate, as in the game), so its
++// inputs (the parameters and the parts' opacities) go to a worker at the end of a step and its results are taken before
++// the next (settle): what is shown, and when, is the same. Whatever needs them at once (a character shown or hidden, an
++// expression flushed: forceModelUpdate), a seek's steps and a model the worker does not have yet are updated on the page
++// as before. A Core tells what changed against its own last update: the one that takes over is first brought to the
++// inputs of the last update, wherever that was made, so its flags are those one Core would have given.
++// Any failure: that update made on the page, and all of them from then on.
++import { CUBISM, coreUrl } from "./cubism.js";
++
++const IDLE_MS = 10000;                      // a model no character uses, and workers without models, let go after this
++const ANSWER_MS = 3000;                     // no answer by then: failed
++
++const SOURCE = (url) => `importScripts(${JSON.stringify(url)});
++const models = new Map();
++const started = new Promise((resolve, reject) => {
++  const t0 = Date.now();
++  const poll = () => {
++    let v = 0;
++    try { v = Live2DCubismCore.Version.csmGetVersion(); } catch (e) { /* not started yet */ }
++    if (v) resolve(); else if (Date.now() - t0 > 10000) reject(new Error("Live2D Cubism Core did not start")); else setTimeout(poll, 10);
++  };
++  poll();
++});
++const load = ({ id, bytes }) => {
++  const C = Live2DCubismCore, moc = C.Moc.fromArrayBuffer(bytes);
++  if (!moc) throw new Error("moc3 rejected");
++  const model = C.Model.fromMoc(moc);
++  if (!model) { moc._release(); throw new Error("no model of the moc3"); }
++  models.set(id, { moc, model });
++  // a model made may have moved the Core's heap: every model's arrays made again over it (cubism.js rebindViews)
++  for (const { model: m } of models.values()) {
++    m.parameters = new C.Parameters(m._ptr); m.parts = new C.Parts(m._ptr); m.drawables = new C.Drawables(m._ptr);
++  }
++};
++const put = (m, { params, parts }) => { m.parameters.values.set(params); m.parts.opacities.set(parts); m.update(); };
++const run = ({ id, prime, now }, transfer) => {
++  const m = models.get(id).model, d = m.drawables, n = d.count;
++  if (prime) { put(m, prime); d.resetDynamicFlags(); }
++  put(m, now);
++  const flags = d.dynamicFlags.slice(), opacity = d.opacities.slice(), renderOrder = d.renderOrders.slice(),
++        screen = d.screenColors.slice(), params = m.parameters.values.slice();
++  let k = 0;
++  for (let i = 0; i < n; i++) if (flags[i] & ${CUBISM.VERTEX_POSITIONS_DID_CHANGE}) k += d.vertexPositions[i].length;
++  const pos = new Float32Array(k);
++  k = 0;
++  for (let i = 0; i < n; i++) if (flags[i] & ${CUBISM.VERTEX_POSITIONS_DID_CHANGE}) { pos.set(d.vertexPositions[i], k); k += d.vertexPositions[i].length; }
++  d.resetDynamicFlags();
++  transfer.push(flags.buffer, opacity.buffer, renderOrder.buffer, screen.buffer, params.buffer, pos.buffer);
++  return { id, flags, opacity, renderOrder, screen, params, pos };
++};
++onmessage = async (e) => {
++  const m = e.data;
++  try {
++    await started;
++    if (m.load) { load(m.load); postMessage({ ready: m.load.id }); }
++    else if (m.drop) { const x = models.get(m.drop); models.delete(m.drop); if (x) { x.model.release(); x.moc._release(); } }
++    else { const transfer = [], out = m.run.map((r) => run(r, transfer)); postMessage({ n: m.n, out }, transfer); }
++  } catch (err) { postMessage({ error: String((err && err.message) || err) }); }
++};`;
++
++// the page's workers and their models, kept over the sessions (a seek makes a new one: its models are there already)
++const crew = { blob: null, workers: [], models: new Map(), free: new Map(), next: 1, failed: false, why: "", jobs: new Map(), idle: 0 };
++
++const fail = (why) => {
++  if (crew.failed) return;
++  crew.failed = true; crew.why = why;
++  console.warn(`Live2D updates on the page from now on (the workers failed: ${why})`);
++  for (const w of crew.workers) w.worker.terminate();
++  crew.workers = []; crew.models.clear(); crew.free.clear();
++  for (const done of crew.jobs.values()) done(null);
++  crew.jobs.clear();
++};
++
++const makeWorker = () => {
++  if (!crew.blob) {
++    const url = coreUrl();
++    if (!url) throw new Error("no URL of the Core");
++    crew.blob = URL.createObjectURL(new Blob([SOURCE(url)], { type: "text/javascript" }));
++  }
++  const w = { worker: new Worker(crew.blob), load: 0 };
++  w.worker.onmessage = ({ data: m }) => {
++    if (m.error) { fail(m.error); return; }
++    if (m.ready) { const x = crew.models.get(m.ready); if (x) x.ready = true; return; }
++    const done = crew.jobs.get(m.n);
++    crew.jobs.delete(m.n);
++    if (done) done(m.out);
++  };
++  w.worker.onerror = (e) => { e.preventDefault(); fail(e.message || "worker error"); };
++  w.worker.onmessageerror = () => fail("message error");
++  crew.workers.push(w);
++  return w;
++};
++
++// a worker's model of `key` nobody uses, else a new one in the worker with the least to do
++const take = (key, size, bytes, count) => {
++  const free = crew.free.get(key);
++  if (free && free.length) return free.pop();
++  while (crew.workers.length < count) makeWorker();
++  const w = crew.workers.reduce((a, b) => (b.load < a.load ? b : a));
++  const x = { id: crew.next++, key, size, w, ready: false };
++  w.load += size;
++  crew.models.set(x.id, x);
++  const b = bytes();
++  w.worker.postMessage({ load: { id: x.id, bytes: b } }, [b]);
++  return x;
++};
++
++const tidy = () => {
++  crew.idle = 0;
++  for (const list of crew.free.values()) for (const x of list) {
++    crew.models.delete(x.id); x.w.load -= x.size;
++    x.w.worker.postMessage({ drop: x.id });
++  }
++  crew.free.clear();
++  if (!crew.models.size) { for (const w of crew.workers) w.worker.terminate(); crew.workers = []; }
++};
++
++const give = (x) => {
++  if (crew.failed || !crew.models.has(x.id)) return;
++  if (!crew.free.has(x.key)) crew.free.set(x.key, []);
++  crew.free.get(x.key).push(x);
++  clearTimeout(crew.idle);
++  crew.idle = setTimeout(tidy, IDLE_MS);
++  if (crew.idle.unref) crew.idle.unref();    // (Node: the tests)
++};
++
++export class CoreShare {
++  // how many workers `want` (0: none) gives on this machine: two cores left to the page, none where that cannot be
++  static count(want) {
++    if (!(want > 0) || crew.failed || typeof Worker !== "function" || typeof Blob !== "function") return 0;
++    const cores = (typeof navigator !== "undefined" && navigator.hardwareConcurrency) || 4;
++    return Math.max(0, Math.min(Math.floor(want), cores - 2));
++  }
++
++  // (the checks) the workers, their models, whether they failed
++  static state() { return { workers: crew.workers.length, models: crew.models.size, failed: crew.failed, why: crew.why }; }
++
++  constructor(count) {
++    this.workers = count;
++    this.hold = true;                       // every update on the page meanwhile (loading, a seek)
++    this.queue = new Map();                 // worker -> the updates of this step, sent together
++    this.waits = [];
++  }
++
++  // a character whose updates may go to a worker; `bytes()`: a copy of its moc3 (an ArrayBuffer, sent away). Its model
++  // is loaded there when it is first updated in the story (an episode has models of 20 characters and more, few of
++  // them at once), its updates made on the page till it is there
++  add(ch, key, bytes) {
++    const size = ch.core.drawables.vertexPositions.reduce((n, v) => n + v.length, 0);
++    ch.share = { of: this, key, size, bytes, model: null, last: null, away: false, asked: null };
++  }
++
++  remove(ch) { if (ch.share) { if (ch.share.model) give(ch.share.model); ch.share = null; } }
++
++  takes(sh) {
++    if (this.hold || crew.failed) return false;
++    if (!sh.model) {
++      try { sh.model = take(sh.key, sh.size, sh.bytes, this.workers); } catch (e) { fail(String((e && e.message) || e)); return false; }
++    }
++    return sh.model.ready;
++  }
++
++  // the update of inputs `now` asked of the worker (`prime`: the last update's, when the page made that one)
++  ask(ch, prime, now) {
++    const x = ch.share.model;
++    ch.share.asked = { now, prev: ch.share.last };
++    if (!this.queue.size) queueMicrotask(() => this._send());
++    if (!this.queue.has(x.w)) this.queue.set(x.w, []);
++    this.queue.get(x.w).push({ ch, asked: ch.share.asked, run: { id: x.id, prime, now } });
++  }
++
++  _send() {
++    const q = this.queue;
++    this.queue = new Map();
++    for (const [w, list] of q) {
++      if (crew.failed) { this.waits.push({ list, answer: Promise.resolve(null) }); continue; }
++      const n = crew.next++;
++      this.waits.push({ list, answer: new Promise((resolve) => crew.jobs.set(n, resolve)) });
++      w.worker.postMessage({ n, run: list.map((x) => x.run) });
++    }
++  }
++
++  get pending() { return this.waits.length > 0 || this.queue.size > 0; }
++
++  // the answers of the step before, into their characters; before a step
++  async settle() {
++    if (this.queue.size) this._send();
++    const waits = this.waits;
++    this.waits = [];
++    let timer = 0;
++    const late = new Promise((resolve) => { timer = setTimeout(() => { fail("no answer"); resolve(null); }, ANSWER_MS); });
++    const answers = await Promise.race([Promise.all(waits.map((w) => w.answer)), late]);
++    clearTimeout(timer);
++    waits.forEach(({ list }, k) => list.forEach(({ ch, asked }, i) => {
++      // (made on the page meanwhile, or the character let go: nothing to take)
++      if (!ch.share || ch.share.asked !== asked) return;
++      const out = answers && answers[k];
++      if (out) ch.takeShared(out[i]); else ch.updateHere();
++    }));
++  }
++}
 diff --git a/src/live2d/cubism.js b/src/live2d/cubism.js
-index 43aa7a4..84c5f57 100644
+index 43aa7a4..31beed7 100644
 --- a/src/live2d/cubism.js
 +++ b/src/live2d/cubism.js
-@@ -73,6 +73,7 @@ export class CubismModel {
+@@ -31,6 +31,13 @@ export const cubismCore = () => {
+   return promise;
+ };
+ 
++// local fork: the URL of the page's Live2D Core (the workers load it too); null without one
++export const coreUrl = () => {
++  if (typeof document === "undefined") return null;
++  for (const s of document.scripts) if (/live2dcubismcore(\.min)?\.js(\?|#|$)/i.test(s.src)) return s.src;
++  return null;
++};
++
+ // csmGetDrawableConstantFlags / csmGetDrawableDynamicFlags bits
+ export const CUBISM = {
+   BLEND_ADDITIVE: 1 << 0, BLEND_MULTIPLICATIVE: 1 << 1, IS_DOUBLE_SIDED: 1 << 2, IS_INVERTED_MASK: 1 << 3,
+@@ -73,6 +80,7 @@ export class CubismModel {
      const latest = C.Version.csmGetLatestMocVersion();
      if (b[4] > latest) throw new Error(`moc3 version ${b[4]} is newer than this Cubism Core supports (${latest})`);
      this.moc = C.Moc.fromArrayBuffer(mocBytes);
@@ -737,7 +1058,7 @@ index 43aa7a4..84c5f57 100644
      if (!this.moc) { rebindViews(C); throw new Error("moc3 rejected by Cubism Core"); }
      this.model = C.Model.fromMoc(this.moc);
      if (!this.model) {
-@@ -89,12 +90,26 @@ export class CubismModel {
+@@ -89,12 +97,26 @@ export class CubismModel {
  
    update() { this.model.update(); }
  
@@ -914,10 +1235,10 @@ index 1b14ee0..60af88d 100644
      }
      if (error) throw error;
 diff --git a/src/story/element.js b/src/story/element.js
-index 78683bb..cf07ecb 100644
+index 78683bb..cb06b47 100644
 --- a/src/story/element.js
 +++ b/src/story/element.js
-@@ -24,13 +24,20 @@ import { StoryPlayer } from "./player.js";
+@@ -24,13 +24,22 @@ import { StoryPlayer } from "./player.js";
  //   volume-bgm, volume-se, volume-voice   0..1
  //   volume-movie the videos' own sound, 0..1 (the game's movie sound volume; no option of the app changes it)
  //   no-voice     play without voices (boolean), read when the story loads
@@ -926,6 +1247,8 @@ index 78683bb..cf07ecb 100644
 +//                with little latency, e.g. a PC). Read when the story loads
 +//   frame-rate   local fork: game frames per second, 30 (default: the game's ADV, AdvPlayerSettings) or 60. Read when
 +//                the story loads
++//   core-workers local fork: the Live2D models' updates worked out in this many workers (default: none, on the page).
++//                Read when the story loads
 +//   keep-decoded local fork (boolean): keep the episode's decoded sounds and images for the player's next sessions, so
 +//                that a seek (a new session at the line) starts without decoding them again. Read when the story loads
  // Methods and properties as StoryPlayer: play(), pause(), next(), skip(), seekToLine(i), seekVideo(sec),
@@ -939,7 +1262,7 @@ index 78683bb..cf07ecb 100644
  const OFF = new Set(["off", "false", "0", "no"]);
  const ELEMENT_CSS = `:host { display: block; position: relative; aspect-ratio: 13 / 6; contain: content; }
  :host([hidden]) { display: none; }`;
-@@ -89,6 +96,12 @@ export class OurnotesStoryElement extends Base {
+@@ -89,6 +98,12 @@ export class OurnotesStoryElement extends Base {
    async seekToLine(i) { return (await this._ready).seekToLine(i); }
    async seekVideo(sec) { return (await this._ready).seekVideo(sec); }
    async setVolume(category, v) { (await this._ready).setVolume(category, v); }
@@ -952,13 +1275,13 @@ index 78683bb..cf07ecb 100644
  
    _flag(name, dflt) {
      if (!this.hasAttribute(name)) return dflt;
-@@ -146,7 +159,8 @@ export class OurnotesStoryElement extends Base {
+@@ -146,7 +161,8 @@ export class OurnotesStoryElement extends Base {
        quality: this.getAttribute("quality") || undefined, resolution: this.getAttribute("resolution") || undefined,
        line: num("line"), autoplay: this.hasAttribute("autoplay"),
        filmGrain: this.getAttribute("film-grain") ?? undefined,
 -      controls: this._flag("controls", true), voice: !this.hasAttribute("no-voice"),
 +      controls: this._flag("controls", true), voice: !this.hasAttribute("no-voice"), lipSyncLead: num("lip-sync-lead"),
-+      frameRate: num("frame-rate"), keepDecoded: this.hasAttribute("keep-decoded"), lighting: this._lighting,
++      frameRate: num("frame-rate"), coreWorkers: num("core-workers"), keepDecoded: this.hasAttribute("keep-decoded"), lighting: this._lighting,
        volumes: { Bgm: this._volume("volume-bgm"), Se: this._volume("volume-se"), Voice: this._volume("volume-voice"),
                   Movie: this._volume("volume-movie") },
        seed: num("seed"), signal: abort.signal, on: Object.fromEntries(EVENTS.map((t) => [t, relay])),
@@ -1038,10 +1361,10 @@ index 6d480cb..0ecea7e 100644
  export const ADV_COMMAND = ["In", "Out", "Talk", "Delay", "Shake", "FadeOut", "FadeIn", "Focus", null, "Forward", "Back",
 diff --git a/src/story/lighting-depth.js b/src/story/lighting-depth.js
 new file mode 100644
-index 0000000..f5017a5
+index 0000000..a5651ed
 --- /dev/null
 +++ b/src/story/lighting-depth.js
-@@ -0,0 +1,309 @@
+@@ -0,0 +1,321 @@
 +// local fork: the depth of a Live2D model's vertices, read from how its rig turns (lighting-parts.js). Not in the game.
 +//
 +// A Live2D rig fakes the turn of the head and the body as parallax: turned to the side, the front hair moves the most,
@@ -1226,6 +1549,7 @@ index 0000000..f5017a5
 +  // which arm a parameter of ARM moves: the left (paramArmL01, hand_l_01, hand_L_07) or the right (paramArmR01, hand_R_01)
 +  const ARM_L = /^param_?arm_?l|^hand_?l/i;
 +  const ARM_R = /^param_?arm_?r|^hand_?r/i;
++  const ELBOW = /^param_?arm_?[lr]_?0?2$/i;                 // the turn at the elbow (rigOf: fore)
 +  // the hair's (its sway, the physics' outputs): the fringe and the side locks, the back hair (docs/parts-classification.md:
 +  // the same names across the bands' rigs, 2026-12-05)
 +  const HAIR_FRONT = /^paramhair(front|side)/i;
@@ -1339,11 +1663,22 @@ index 0000000..f5017a5
 +  // (motionsBy): {dep, arm, hair} as the three give them, each null where it fails (its error in errors)
 +  function rigOf(core) {
 +    const errors = [], tryOf = (f) => { try { return f(); } catch (e) { errors.push(String((e && e.message) || e)); return null; } };
++    // the model as it is now (its defaults, lighting-rig.js): the vertices, which parts show, the drawing order
++    // (lighting-parts.js _neckOf: the ear found at these, the same whatever pose a model is first drawn in)
++    const rest = tryOf(() => {
++      const d = core.drawables, n = d.count;
++      core.update();
++      return { pos: Array.from({ length: n }, (_, k) => Float32Array.from(d.vertexPositions[k])), op: Float32Array.from(d.opacities),
++               order: Int32Array.from(d.renderOrders) };
++    });
 +    const dep = tryOf(() => turnDepth(core));
-+    const m = tryOf(() => motionsBy(core, [{ re: ARM, groupOf: ARM_GROUP }, { re: HAIR }, { re: HAIR_FRONT }, { re: HAIR_BACK }]));
++    const m = tryOf(() => motionsBy(core, [{ re: ARM, groupOf: ARM_GROUP }, { re: HAIR }, { re: HAIR_FRONT }, { re: HAIR_BACK }, { re: ELBOW }]));
 +    const arm = m && m[0] ? tryOf(() => armOf(m[0], m[1])) : null;
 +    const hair = m ? tryOf(() => hairOf(movedOf(m[2]), movedOf(m[3]))) : null;
-+    return { dep, arm, hair, errors };
++    // the hands (the drawables the arms' parameters show or hide: a rig's hands are drawn one for each shape) and how far
++    // the elbow's turn moves each (the forearm the most): lighting.js _forearms
++    const hand = m && m[0] ? Uint8Array.from(m[0].op) : null, fore = m && m[4] ? Float32Array.from(m[4].out) : null;
++    return { dep, arm, hair, rest, hand, fore, errors };
 +  }
 +
 +  return { TURNS, turnDepth, alignHead, FEATURE, featureParts, ARM, ARM_L, ARM_R, HAIR_FRONT, HAIR_BACK, armParts, hairParts, rigOf };
@@ -1353,10 +1688,10 @@ index 0000000..f5017a5
 +               rigOf } = depthKit();
 diff --git a/src/story/lighting-parts.js b/src/story/lighting-parts.js
 new file mode 100644
-index 0000000..d8edbc0
+index 0000000..066f06a
 --- /dev/null
 +++ b/src/story/lighting-parts.js
-@@ -0,0 +1,1454 @@
+@@ -0,0 +1,1746 @@
 +import { UnityProgram, sharedProgram } from "../engine/glsl.js";
 +import { untracked } from "../engine/gltrack.js";
 +import { GLTarget } from "../engine/texture.js";
@@ -1482,6 +1817,96 @@ index 0000000..d8edbc0
 +#endif
 +`;
 +
++// (setLighting batch) INFO_SRC for many parts in one draw, each part's values read from a table (a float texture, a row
++// a part, BATCH_COLS texels: PartsView._batchRow) by the part's number on its vertices (lit_Part) and its figure's first
++// row (lit_Row). The same sums, the same pixels. The figure's textures (n at the most) are all read and the part's taken
++// (one read under a branch has no derivatives); the mask read for every part, used where it has one (lit v 1, 2 inverted).
++// Not for a model with baked normals (lit_NormalMap). lit_Mode: INFO_SRC's lit_Info.w (a sheer part's 6, 7 here), -1
++// the neck's pass
++const BATCH_COLS = 11;
++const BATCH_SRC = (n, paint) => `#ifdef VERTEX
++#version 300 es
++precision highp float;
++uniform highp sampler2D lit_Table;
++uniform float lit_Row;
++uniform vec4 hlslcc_mtx4x4unity_MatrixVP[4];
++uniform vec4 lit_View;
++in highp vec4 in_POSITION0;
++in mediump vec4 in_COLOR0;
++in mediump vec2 in_TEXCOORD0;
++in float lit_Part;
++${paint ? "out vec2 vSide;" : "in float lit_Z;\nin vec2 lit_N;\nout float vZ;\nout vec2 vN;\nflat out vec4 vInfo; flat out vec4 vTone; flat out vec4 vBase;"}
++flat out vec4 vTile; flat out vec4 vMisc; flat out vec2 vOp;
++out vec4 vColor; out vec2 vUv; out vec2 vMask;
++void main() {
++  int row = int(lit_Part + lit_Row + 0.5);
++  vec4 M0 = texelFetch(lit_Table, ivec2(0, row), 0), M1 = texelFetch(lit_Table, ivec2(1, row), 0);
++  vec4 M2 = texelFetch(lit_Table, ivec2(2, row), 0), M3 = texelFetch(lit_Table, ivec2(3, row), 0);
++  vec4 tone = texelFetch(lit_Table, ivec2(5, row), 0), base = texelFetch(lit_Table, ivec2(6, row), 0);
++  vec4 tile = texelFetch(lit_Table, ivec2(7, row), 0), tr = texelFetch(lit_Table, ivec2(8, row), 0);
++  vec4 w = M0 * in_POSITION0.x + M1 * in_POSITION0.y
++         + M2 * in_POSITION0.z + M3;
++  gl_Position = hlslcc_mtx4x4unity_MatrixVP[0] * w.x + hlslcc_mtx4x4unity_MatrixVP[1] * w.y
++              + hlslcc_mtx4x4unity_MatrixVP[2] * w.z + hlslcc_mtx4x4unity_MatrixVP[3] * w.w;
++  vColor = in_COLOR0; vUv = in_TEXCOORD0;
++  vTile = tile; vMisc = texelFetch(lit_Table, ivec2(10, row), 0); vOp = vec2(tone.w, base.w);
++  vec4 ax = hlslcc_mtx4x4unity_MatrixVP[0] * M0.x
++           + hlslcc_mtx4x4unity_MatrixVP[1] * M0.y
++           + hlslcc_mtx4x4unity_MatrixVP[2] * M0.z;
++  vec4 ay = hlslcc_mtx4x4unity_MatrixVP[0] * M1.x
++           + hlslcc_mtx4x4unity_MatrixVP[1] * M1.y
++           + hlslcc_mtx4x4unity_MatrixVP[2] * M1.z;
++${paint ? `  vec4 host = texelFetch(lit_Table, ivec2(9, row), 0);
++  vec4 cw = M0 * host.x + M1 * host.y
++          + M3;
++  vec4 c = hlslcc_mtx4x4unity_MatrixVP[0] * cw.x + hlslcc_mtx4x4unity_MatrixVP[1] * cw.y
++         + hlslcc_mtx4x4unity_MatrixVP[2] * cw.z + hlslcc_mtx4x4unity_MatrixVP[3] * cw.w;
++  vec2 d = (gl_Position.xy / gl_Position.w - c.xy / c.w) * lit_View.xy;
++  vSide = d / max(vec2(host.z * length(ax.xy * lit_View.xy), host.w * length(ay.xy * lit_View.xy)), vec2(1.0));` : `  vInfo = texelFetch(lit_Table, ivec2(4, row), 0); vTone = tone; vBase = base;
++  vZ = lit_Z * length(ax.xy * lit_View.xy);
++  vN = lit_N * vec2(ax.x < 0.0 ? -1.0 : 1.0, ay.y < 0.0 ? -1.0 : 1.0);`}
++  vMask = vMisc.x > 0.5 ? (in_POSITION0.xy - tr.xy) * (tile.w * tr.z) + (tile.yz + 0.5) * tile.w : vec2(0.0);
++}
++#endif
++#ifdef FRAGMENT
++#version 300 es
++precision highp float;
++${Array.from({ length: n }, (_, i) => `uniform sampler2D lit_Tex${i};`).join("\n")}
++uniform sampler2D cubism_MaskTexture;
++${paint ? "uniform sampler2D lit_Info; uniform vec4 lit_Size;\nin vec2 vSide;" : "uniform float lit_Mode;\nin float vZ;\nin vec2 vN;\nflat in vec4 vInfo; flat in vec4 vTone; flat in vec4 vBase;"}
++flat in vec4 vTile; flat in vec4 vMisc; flat in vec2 vOp;
++in vec4 vColor; in vec2 vUv; in vec2 vMask;
++layout(location = 0) out vec4 o0;
++${paint ? "" : "layout(location = 1) out vec4 o1;\nlayout(location = 2) out vec4 o2;\nlayout(location = 3) out vec4 o3;"}
++void main() {
++  vec4 t = texture(lit_Tex0, vUv);
++${Array.from({ length: n - 1 }, (_, i) => `  vec4 t${i + 1} = texture(lit_Tex${i + 1}, vUv); if (vOp.y > ${i}.5) t = t${i + 1};`).join("\n")}
++  float a = t.a * vColor.a * vOp.x;
++  vec4 m = texture(cubism_MaskTexture, vMask);
++  if (vMisc.x > 0.5) {
++    vec2 lo = vTile.yz * vTile.w, hi = lo + vTile.w;
++    float inTile = step(lo.x, vMask.x) * step(lo.y, vMask.y) * step(vMask.x, hi.x) * step(vMask.y, hi.y);
++    vec4 ch = vec4(equal(vec4(vTile.x), vec4(0.0, 1.0, 2.0, 3.0)));
++    float k = inTile * dot(m, ch);
++    a *= vMisc.x > 1.5 ? 1.0 - k : k;
++  }
++  if (a < 0.004) discard;
++${paint ? `  vec4 front = texture(lit_Info, gl_FragCoord.xy * lit_Size.zw);
++  if (front.a > 0.5 && front.r / front.a > vMisc.z) discard;
++  float dark = clamp((1.0 - dot(t.rgb, vec3(0.299, 0.587, 0.114))) * 5.0, 0.0, 1.0);
++  vec2 sd = clamp(vSide, -1.0, 1.0) * 0.5 + 0.5;
++  o0 = vec4(1.0, sd, 1.0) * a * dark;` : `  if (lit_Mode < -0.5) { o0 = vec4(vMisc.y, 0.0, 0.0, 1.0) * a; o1 = o2 = o3 = vec4(0.0); return; }
++  int mode = int(lit_Mode + 0.5);
++  if (vInfo.w > 0.5) mode = mode == 1 ? 6 : mode == 3 ? 7 : mode;
++  if (mode == 3 && a >= 0.5) discard;
++  o0 = mode == 0 || mode == 3 || mode == 7 || (mode == 4 && a < 0.5) ? vec4(vInfo.xyz, 1.0) * a : mode != 6 && a >= 0.5 ? vec4(vInfo.xyz, 1.0) : vec4(0.0);
++  o1 = vec4(vTone.rgb, 1.0) * a;
++  o2 = vec4(vBase.rgb, 1.0) * a;
++  o3 = vec4(vZ, vN, 1.0) * a;`}
++}
++#endif
++`;
++
 +// the drawables' UV meshes into tiles of a small target (the mean colour of a drawable's texture)
 +const TILE_VS = `#version 300 es
 +layout(location = 0) in vec2 aUv;
@@ -1520,6 +1945,7 @@ index 0000000..d8edbc0
 +const TONE_WARM = 0.06, TONE_COOL = 0.03;
 +const warmOf = (c) => c[0] - c[2];
 +// (armSides) the info's b added by lighting-depth.js armParts' value (2 the left arm, 3 the right)
++const CULL_EDGE = 1.01;                    // (cull) the screen's edge in clip units, a little out of it
 +const ARM_SIDE_B = [0, 0, 0.125, 0.25];
 +const toneKey = (c) => [0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2], 3 * (c[0] - c[1]), 3 * (c[1] - c[2])];
 +// (faceTone) the model's skin shadow colour: the multiplies' of its skin with one of its own (a hand, the neck, the
@@ -1583,6 +2009,7 @@ index 0000000..d8edbc0
 +    this.keepUnder = true;                 // (hardInfo) a thin part over another: the one under it kept (false: mixed, the A/B)
 +    this.sheerParts = false;               // (hardInfo) a sheer part never in front of another (sheerMode; lighting.js sheerParts)
 +    this.rigHair = true;                   // the hair the rig sways is hair (m.hair; false: by the shapes only, the lab's A/B)
++    this.batch = false;                    // (lean, direct) a figure's parts in one draw, not one each (BATCH_SRC; setLighting batch)
 +    this.lean = false;                     // the parts drawn again with less work on the CPU (2026-12-09, 5 figures slow):
 +                                           // each part's own values made once a frame, the program's values from three
 +                                           // short sheets, the program and its textures not set again when the same one
@@ -1643,6 +2070,7 @@ index 0000000..d8edbc0
 +  release() {
 +    for (const t of Object.values(this.rt)) if (t) t.release();
 +    this.rt = {};
++    if (this.table) { this.gl.deleteTexture(this.table.tex); this.table = null; }
 +  }
 +
 +  // the character of a model by its name (adv_live2d_nyamu_009_live_01, live2d_nyamu_009_birthday2627_01: nyamu_009;
@@ -1692,6 +2120,10 @@ index 0000000..d8edbc0
 +    const gl = this.gl;
 +    gl.deleteBuffer(m.zbuf); gl.deleteBuffer(m.nbuf);
 +    for (const v of m.vaos.values()) gl.deleteVertexArray(v);
++    if (m.bat) {
++      gl.deleteBuffer(m.bat.part);
++      for (const b of m.bat.lists.values()) { gl.deleteBuffer(b.ibo); for (const v of b.vaos.values()) gl.deleteVertexArray(v); }
++    }
 +    for (const t of m.maps) if (t && t.glTexture) gl.deleteTexture(t.glTexture);
 +    this.models.delete(d);
 +    if (this.picked && this.picked.items.some((it) => it.drawing === d)) this.picked = null;
@@ -1704,6 +2136,116 @@ index 0000000..d8edbc0
 +      this.progs.set(k, UnityProgram.share ? sharedProgram(this.gl, label, src) : new UnityProgram(this.gl, label, src));
 +    }
 +    return this.progs.get(k);
++  }
++
++  // ------------------------------------------------------------- (batch) many parts in one draw
++  _batchProg(n, paint) {
++    const k = `batch ${n},${paint}`;
++    if (!this.progs.has(k)) {
++      const label = `lighting parts ${k}`, src = BATCH_SRC(n, paint);
++      const p = UnityProgram.share ? sharedProgram(this.gl, label, src) : new UnityProgram(this.gl, label, src);
++      p.at = Object.fromEntries([...p.uniforms, ...p.samplers].map((u) => [u.name, u]));
++      this.progs.set(k, p);
++    }
++    return this.progs.get(k);
++  }
++
++  // a model's own for it: its textures (their number per part), its indices as the drawing's buffer holds them, the
++  // parts' numbers on the vertices, its index lists (_batchDraw). null where it cannot (baked normals, over 4 textures)
++  _batchOf(d, m) {
++    if (m.maps.some(Boolean)) return null;
++    if (m.bat !== undefined) return m.bat;
++    const gl = this.gl, R = d.ch.renderers, ids = [...new Set(R.map((r) => r.texture))];
++    if (ids.length > 4) return (m.bat = null);
++    const last = d.slots.reduce((a, s) => Math.max(a, s.first + s.count), 0);
++    const idx = new (d.indexSize === 4 ? Uint32Array : Uint16Array)(last), part = new Float32Array(d.positions.length / 2);
++    for (const r of R) {
++      const s = d.slots[r.index];
++      for (let i = 0; i < r.indices.length; i++) idx[s.first + i] = s.base + r.indices[i];
++      part.fill(r.index, s.base, s.base + r.uvs.length / 2);
++    }
++    const buf = gl.createBuffer();
++    gl.bindBuffer(gl.ARRAY_BUFFER, buf); gl.bufferData(gl.ARRAY_BUFFER, part, gl.STATIC_DRAW);
++    return (m.bat = { ids, texOf: R.map((r) => ids.indexOf(r.texture)), n: ids.length > 2 ? 4 : 2, idx, part: buf, lists: new Map() });
++  }
++
++  // this frame's table for the figures `ds`: their rows one after the other; null where it would not fit
++  _batchTable(ds) {
++    const gl = this.gl, rowOf = new Map();
++    let rows = 0;
++    for (const d of ds) { rowOf.set(d, rows); rows += d.slots.length; }
++    if (!rows || rows > gl.getParameter(gl.MAX_TEXTURE_SIZE)) return null;
++    let T = this.table;
++    if (!T || T.rows < rows) {
++      if (T) gl.deleteTexture(T.tex);
++      T = this.table = { rows: Math.ceil(rows / 512) * 512, tex: gl.createTexture() };
++      T.data = new Float32Array(T.rows * BATCH_COLS * 4);
++      gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, T.tex);
++      gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA32F, BATCH_COLS, T.rows);
++      for (const k of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D, k, gl.NEAREST);
++      for (const k of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T]) gl.texParameteri(gl.TEXTURE_2D, k, gl.CLAMP_TO_EDGE);
++    }
++    T.rowOf = rowOf; T.used = rows;
++    return T;
++  }
++
++  _batchUpload(T) {
++    const gl = this.gl;
++    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, T.tex);
++    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false); gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
++    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, BATCH_COLS, T.used, gl.RGBA, gl.FLOAT, T.data, 0);
++  }
++
++  // `runs` (in the drawing order: [{d, parts: [drawable indices]}], a run the parts of one figure after each other)
++  // drawn, one draw a run. The index list of `key` made again only where the parts or their order changed
++  _batchDraw(key, runs, T, paint, { VP, view, mode = 0, info = null, size = null }) {
++    const gl = this.gl, seen = new Map();
++    for (const { d, parts } of runs) {
++      const m = this.models.get(d), B = m.bat, P = this._batchProg(B.n, paint), at = P.at;
++      const no = seen.get(d) || 0, k = `${key} ${no}`;
++      seen.set(d, no + 1);
++      let L = B.lists.get(k);
++      if (!L) B.lists.set(k, (L = { ibo: gl.createBuffer(), vaos: new Map(), parts: [], count: 0 }));
++      let vao = L.vaos.get(P);
++      if (!vao) {
++        L.vaos.set(P, (vao = gl.createVertexArray()));
++        gl.bindVertexArray(vao);
++        for (const [name, loc] of Object.entries(P.attribs)) {
++          if (loc < 0) continue;
++          const [buf, n] = { in_POSITION0: [d.buf.pos, 2], in_TEXCOORD0: [d.buf.uv, 2], in_COLOR0: [d.buf.color, 4], lit_Z: [m.zbuf, 1], lit_N: [m.nbuf, 2], lit_Part: [B.part, 1] }[name] || [];
++          if (!buf) throw new Error(`${P.label}: attribute ${name}`);
++          gl.bindBuffer(gl.ARRAY_BUFFER, buf);
++          gl.vertexAttribPointer(loc, n, gl.FLOAT, false, 0, 0);
++          gl.enableVertexAttribArray(loc);
++        }
++        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, L.ibo);
++      } else gl.bindVertexArray(vao);
++      let same = L.parts.length === parts.length;
++      for (let i = 0; same && i < parts.length; i++) same = L.parts[i] === parts[i];
++      if (!same) {
++        let c = 0;
++        for (const i of parts) c += d.slots[i].count;
++        const a = new B.idx.constructor(c);
++        let o = 0;
++        for (const i of parts) { const s = d.slots[i]; a.set(B.idx.subarray(s.first, s.first + s.count), o); o += s.count; }
++        gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, a, gl.DYNAMIC_DRAW);
++        L.parts = parts; L.count = c;
++      }
++      if (!L.count) continue;
++      gl.useProgram(P.program);
++      gl.uniform4fv(at.hlslcc_mtx4x4unity_MatrixVP.loc, VP);
++      gl.uniform1f(at.lit_Row.loc, T.rowOf.get(d));
++      gl.uniform4f(at.lit_View.loc, view[0], view[1], 0, 0);
++      if (at.lit_Mode) gl.uniform1f(at.lit_Mode.loc, mode);
++      if (at.lit_Size) gl.uniform4f(at.lit_Size.loc, size[0], size[1], size[2], size[3]);
++      for (const t of P.samplers) {
++        const x = t.name === "lit_Table" ? T.tex : t.name === "lit_Info" ? info.glTexture : t.name === "cubism_MaskTexture" ? d.maskRT.glTexture
++          : d.textures.get(B.ids[+t.name.slice(7)] ?? B.ids[0]).glTexture;
++        gl.activeTexture(gl.TEXTURE0 + t.unit); gl.bindTexture(gl.TEXTURE_2D, x);
++        if (!t.set) { gl.uniform1i(t.loc, t.unit); t.set = true; }
++      }
++      gl.drawElements(gl.TRIANGLES, L.count, d.indexType, 0);
++    }
 +  }
 +
 +  _target(key, w, h, opts) {
@@ -1857,9 +2399,9 @@ index 0000000..d8edbc0
 +    // the arms' and the hands' drawables (their parameters: lighting-depth.js armParts); the hair the rig sways
 +    // (lighting-depth.js hairParts: its parameters). (rigAhead) all three of the model at its defaults, read ahead
 +    // (lighting-rig.js); else of the pose it has now, here (300 to 460 ms a character)
-+    let dep = null, arm = null, hair = null;
++    let dep = null, arm = null, hair = null, rest = null, hand = null, fore = null;
 +    const rig = this.rigAhead && ch.core ? rigNow(ch) : null;
-+    if (rig) ({ dep, arm, hair } = rig);
++    if (rig) ({ dep, arm, hair, rest = null, hand = null, fore = null } = rig);
 +    else {
 +      try { dep = ch.core ? turnDepth(ch.core) : null; } catch (e) { console.warn(e); }
 +      try { arm = ch.core ? armParts(ch.core) : null; } catch (e) { console.warn(e); }
@@ -1885,7 +2427,7 @@ index 0000000..d8edbc0
 +    const sheer = new Uint8Array(n);
 +    ch.renderers.forEach((r, i) => { const c = all8[i]; if (c && !isMultiply(r) && c[7] < SHEER_SOLID && c[8] < SHEER_MEAN) sheer[i] = 1; });
 +    m = { tone, toneN, toneNH, toneB, toneG, own, caster, base, size, mean, multiplies: mul.length, texOf, maps: [], sheer,
-+          z, zbuf: buffer(z), n: nrm, nbuf: buffer(nrm), head: dep ? dep.head : null, arm, hair, vaos: new Map(),
++          z, zbuf: buffer(z), n: nrm, nbuf: buffer(nrm), head: dep ? dep.head : null, arm, hair, rest, hand, fore, vaos: new Map(),
 +          depth: { source: dep ? "turns" : "none", nod: dep ? dep.nod : 0 }, depthAt: performance.now() };
 +    this.models.set(d, m);
 +    if (this.depthBase && ch.name) this._loadDepth(d, m);
@@ -1963,31 +2505,48 @@ index 0000000..d8edbc0
 +  _neckOf(d, m) {
 +    if (!m.head) return null;
 +    if (m.neckFor === m.head && m.neckRig === this.rigHair && m.neckEars === this.ears) return m.neck;
++    this._neckAt(d, m, null);
++    // (rest: the model at its defaults, lighting-rig.js) the ear from there, not from the pose it is first drawn in:
++    // found once and kept for the session, a head turned or the eyes shut in that frame (a seek into a motion) had an
++    // eyelid or the blush at the face's edge for an ear, so the fringe its outline there: a lump of shade on the
++    // fringe that stayed (2026-12-19). The face's colour too where the pose had no face
++    if (m.rest && this.ears) {
++      const at = Object.create(m);
++      this._neckAt(d, at, m.rest);
++      m.ear = at.ear;
++      if (!m.faceC && at.faceC) m.faceC = at.faceC;
++    }
++    return m.neck;
++  }
++
++  // _neckOf's read, into `m`: of the model as drawn now, or (rest) as {pos, op, order} per drawable
++  _neckAt(d, m, rest) {
 +    m.neckFor = m.head; m.neckRig = this.rigHair; m.neckEars = this.ears; m.ear = null; m.neck = null; m.fringe = null; m.overlay = null; m.under = null;
 +    const P = d.positions, Rs = d.ch.renderers, B = m.base;
 +    const box = (i) => {
-+      const s = d.slots[i], n = Rs[i].uvs.length / 2;
++      const n = Rs[i].uvs.length / 2, Q = rest ? rest.pos[i] : P, o = rest ? 0 : d.slots[i].base;
 +      let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
 +      for (let k = 0; k < n; k++) {
-+        const x = P[(s.base + k) * 2], y = P[(s.base + k) * 2 + 1];
++        const x = Q[(o + k) * 2], y = Q[(o + k) * 2 + 1];
 +        x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y);
 +      }
 +      return [x0, x1, y0, y1];
 +    };
-+    const shown = (r) => r.enabled && r.opacity > 0.05 && !isMultiply(r);
++    const shown = (r) => (rest ? rest.op[r.index] > 0.05 : r.enabled && r.opacity > 0.05) && !isMultiply(r);
++    const ordOf = (r) => (rest ? rest.order[r.index] : r.renderOrder);
 +    // not drawn before the middle of the body (layerOf: the back hair): a pale part behind it (the inside of blonde
 +    // hair, あられ's) taken for the face, the face itself lost (2026-12-05)
 +    const ro = [];
-+    Rs.forEach((r, i) => { if (!m.head[i] && shown(r)) ro.push(r.renderOrder); });
++    Rs.forEach((r, i) => { if (!m.head[i] && shown(r)) ro.push(ordOf(r)); });
 +    ro.sort((a, b) => a - b);
 +    const midRO = ro.length ? ro[ro.length >> 1] : -Infinity;
 +    let face = -1, fa = 0, F = null, fo = 0;
 +    Rs.forEach((r, i) => {
-+      if (!m.head[i] || !shown(r) || r.renderOrder < midRO) return;
++      if (!m.head[i] || !shown(r) || ordOf(r) < midRO) return;
 +      const c = [B[i * 3], B[i * 3 + 1], B[i * 3 + 2]];
 +      if (!(c[0] > 0.9 && c[0] - c[2] > 0.04 && c[0] >= c[1] && c[1] > 0.88)) return;
 +      const b = box(i), a = (b[1] - b[0]) * (b[3] - b[2]);
-+      if (a > fa) { fa = a; face = i; F = b; fo = r.renderOrder; }
++      if (a > fa) { fa = a; face = i; F = b; fo = ordOf(r); }
 +    });
 +    if (face < 0) return null;
 +    const fh = F[3] - F[2], fw = F[1] - F[0];
@@ -2028,11 +2587,11 @@ index 0000000..d8edbc0
 +      if (!skin || !(mx > F[0] && mx < F[1] && w >= 0.4 * fw && w <= 1.4 * fw)) return;
 +      // the head's (turning with it) drawn behind the face and reaching below its bottom (not the face's own shades,
 +      // drawn after it); the body's skin under it (the collarbones, the collar's V) is the body's
-+      if (m.head[i] && r.renderOrder < fo && b[2] < F[2] && b[3] <= F[2] + 0.6 * fh) { neck[i] = 1; n++; nwhy[i] = "neck-skin"; return; }
++      if (m.head[i] && ordOf(r) < fo && b[2] < F[2] && b[3] <= F[2] + 0.6 * fh) { neck[i] = 1; n++; nwhy[i] = "neck-skin"; return; }
 +      // or the body's (not turning with the head: the neck moved with the body, そよ's uniform's, read as the body,
 +      // 2026-12-05) drawn behind the face, its top up under the chin, its bottom near it (a neck's height at most:
 +      // not the collar's V, the collarbones below it)
-+      if (!m.head[i] && r.renderOrder < fo && b[3] > F[2] && b[3] <= F[2] + 0.6 * fh && b[2] >= F[2] - 0.4 * fh) {
++      if (!m.head[i] && ordOf(r) < fo && b[3] > F[2] && b[3] <= F[2] + 0.6 * fh && b[2] >= F[2] - 0.4 * fh) {
 +        neck[i] = 1; n++; nwhy[i] = "neck-body";
 +      }
 +    });
@@ -2053,7 +2612,7 @@ index 0000000..d8edbc0
 +      if (!m.head[i] || i === face || neck[i] || !shown(r)) return;
 +      const c = [B[i * 3], B[i * 3 + 1], B[i * 3 + 2]], b = box(i);
 +      if (!skin(c) || !(b[2] < F[2] - mg)) return;
-+      if (r.renderOrder > fo) overlay[i] = 1; else under[i] = 1;
++      if (ordOf(r) > fo) overlay[i] = 1; else under[i] = 1;
 +    });
 +    m.overlay = overlay; m.under = under;
 +    const fringe = new Uint8Array(Rs.length), masked = new Uint8Array(Rs.length);
@@ -2064,7 +2623,7 @@ index 0000000..d8edbc0
 +      let inside = b[0] >= F[0] - mg && b[1] <= F[1] + mg && b[2] >= F[2] - mg && b[3] <= F[3] + mg;
 +      // (with the rig's hair known) mostly over the face's box, not of the hair's colour: of the face too (a mask, a
 +      // pair of glasses wider than the face: docs/parts-classification.md, the mask the face's)
-+      if (this.rigHair && hairC && !inside && r.renderOrder > fo && d2(c, hairC) > 0.02) {
++      if (this.rigHair && hairC && !inside && ordOf(r) > fo && d2(c, hairC) > 0.02) {
 +        const ox = Math.max(0, Math.min(b[1], F[1]) - Math.max(b[0], F[0])), oy = Math.max(0, Math.min(b[3], F[3]) - Math.max(b[2], F[2]));
 +        inside = masked[i] = ox * oy >= 0.6 * Math.max((b[1] - b[0]) * (b[3] - b[2]), 1e-9) ? 1 : 0;
 +      }
@@ -2072,12 +2631,12 @@ index 0000000..d8edbc0
 +      // the neck (a choker, the neck's ribbon: docs/parts-classification.md, the neck's; 初華's read as hair,
 +      // 2026-12-05). Not what hangs from it down the chest (a ribbon's tails, 蛍's, the neck to her chest, 2026-12-05)
 +      const mx = (b[0] + b[1]) / 2;
-+      if (r.renderOrder < fo && b[3] <= F[2] + 0.1 * fh && mx > F[0] && mx < F[1]) {
++      if (ordOf(r) < fo && b[3] <= F[2] + 0.1 * fh && mx > F[0] && mx < F[1]) {
 +        if (b[2] >= F[2] - 0.35 * fh) { neck[i] = 1; n++; nwhy[i] = "neck-choker"; return; }
 +        // (hanging down the chest: the body's, not the fringe's by the draw order below)
 +        under[i] = 1; nwhy[i] = "hang"; return;
 +      }
-+      if (r.renderOrder < fo || !inside || (b[3] >= F[3] - 0.1 * fh && b[2] < F[3])) { fringe[i] = 1; nwhy[i] = "fringe-shape"; }
++      if (ordOf(r) < fo || !inside || (b[3] >= F[3] - 0.1 * fh && b[2] < F[3])) { fringe[i] = 1; nwhy[i] = "fringe-shape"; }
 +      else if (masked[i]) nwhy[i] = "mask";
 +    });
 +    // and the hair the rig sways (m.hair: its parameters move it; docs/parts-classification.md): a strand of the
@@ -2108,7 +2667,7 @@ index 0000000..d8edbc0
 +      });
 +      Rs.forEach((r, i) => {
 +        // (not a mask found above: in the hair's part, にゃむ's, read as the fringe by it, 2026-12-05)
-+        if (!m.head[i] || i === face || neck[i] || fringe[i] || masked[i] || !shown(r) || r.renderOrder < fo) return;
++        if (!m.head[i] || i === face || neck[i] || fringe[i] || masked[i] || !shown(r) || ordOf(r) < fo) return;
 +        // (blonde hair: a pale strand not swaying, 初華's, by its part, 2026-12-05)
 +        const c = [B[i * 3], B[i * 3 + 1], B[i * 3 + 2]];
 +        if (skin(c) && !pale(c)) return;
@@ -2396,6 +2955,14 @@ index 0000000..d8edbc0
 +    const chars = new Map(), n = items.length, order = new Map();
 +    items.forEach((it, i) => order.set(it, (i + 1) / (n + 1)));
 +    const lean = this.lean;
++    // (cull) a part wholly out of what is drawn now (the screen; `box`: a figure's tile, in clip units): its draw
++    // leaves no pixel, left out
++    const culled = (it, box = null) => {
++      if (!this.cull) return false;
++      const b = R._clipBox(it);
++      if (!b) return false;
++      return box ? b[2] < box[0] || b[0] > box[2] || b[3] < box[1] || b[1] > box[3] : b[2] < -CULL_EDGE || b[0] > CULL_EDGE || b[3] < -CULL_EDGE || b[1] > CULL_EDGE;
++    };
 +    // (lean) a part's own values (all the info programs read of _mpb's and of perObject's), made once a frame
 +    const own = new Map();
 +    const ownOf = (it) => {
@@ -2579,13 +3146,43 @@ index 0000000..d8edbc0
 +      gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
 +    };
 +    const hairAcc = new Map(), whole = new Map();
-+    const drawInfo = (mode) => { pass(); for (const it of items) {
++    // (batch) the parts' table (_batchTable), its rows filled in drawInfo's first loop, and the passes' lists
++    const ds = new Set(items.map((it) => it.drawing));
++    const T = this.batch && fast && [...ds].every((d) => this._batchOf(d, this.models.get(d))) ? this._batchTable(ds) : null;
++    const VP0 = frame.globals.unity_MatrixVP;
++    const add = (runs, it) => {
++      const l = runs[runs.length - 1], d = it.drawing;
++      if (l && l.d === d) l.parts.push(it.renderer.index); else runs.push({ d, parts: [it.renderer.index] });
++    };
++    // a part's row: the values of its own (ownOf), then the pass's (`f`, from the row's place in the data)
++    const rowOf = (it, f) => {
++      const r = it.renderer, d = it.drawing, D = T.data, o = (T.rowOf.get(d) + r.index) * BATCH_COLS * 4, B = this.models.get(d).bat;
++      D.set(frame.perObject(r.transform, it.layer ?? 0).unity_ObjectToWorld, o);
++      D[o + 23] = d.ch.rc.opacity; D[o + 27] = B.texOf[r.index];
++      const v = variant(r);
++      if (v) { D.set(r.maskTile, o + 28); D.set(r.maskTransform, o + 32); }
++      D[o + 40] = v;
++      f(D, o);
++    };
++    const infoRuns = [], paintRuns = [];
++    const drawInfo = (mode) => {
++      if (T && infoRuns.done) { this._batchDraw("info", infoRuns, T, 0, { VP: VP0, view: [w / 2, h / 2], mode }); return; }
++      pass(); for (const it of items) {
 +      const r = it.renderer, d = it.drawing;
-+      if (isMultiply(r)) continue;
++      if (isMultiply(r)) {
++        if (T) {
++          used.add(d);
++          if (culled(it)) continue;
++          rowOf(it, (D, o) => { D.set(this.sides ? this._host(d, r) : [0, 0, 1, 1], o + 36); D[o + 42] = order.get(it) + 0.5 / (n + 1); });
++          add(paintRuns, it);
++        }
++        continue;
++      }
 +      if (!chars.has(d)) chars.set(d, chars.size + 1);
-+      const q = fast ? recOf(it) : null, m = q ? q.m : this.model(d);
++      const q = fast && !T ? recOf(it) : null, m = q ? q.m : this.model(d);
++      if (T) rowOf(it, (D, o) => { D[o + 41] = layerOf(it, m) === 4 ? 1 : 0; });
 +      if (left(it, m)) continue;
-+      const prog = q ? q.prog : this._prog(variant(r), 0);
++      const prog = T ? null : q ? q.prog : this._prog(variant(r), 0);
 +      const t = m.tone, b = m.base, i = r.index, il = infoLayer(it, m);
 +      // (the hair with no multiply of its own: its character's hand-set one, setOverrides hair; 8 a part of its own of
 +      // the hair: as 7 by the drawing order, a lock between the fringe and the back hair)
@@ -2609,6 +3206,16 @@ index 0000000..d8edbc0
 +        const w = d.slots[i].count, acc = hairAcc.get(d) || [0, 0, 0, 0];
 +        acc[0] += b[i * 3] * w; acc[1] += b[i * 3 + 1] * w; acc[2] += b[i * 3 + 2] * w; acc[3] += w; hairAcc.set(d, acc);
 +      }
++      used.add(d);
++      if (T) {
++        const D = T.data, o = (T.rowOf.get(d) + i) * BATCH_COLS * 4;
++        D[o + 16] = order.get(it); D[o + 17] = chars.get(d) / 16; D[o + 18] = infoB(it, m); D[o + 19] = this.sheerParts && m.sheer && m.sheer[i] ? 1 : 0;
++        D[o + 20] = ot ? ot[0] : tt[i * 3]; D[o + 21] = ot ? ot[1] : tt[i * 3 + 1]; D[o + 22] = ot ? ot[2] : tt[i * 3 + 2];
++        D[o + 24] = b[i * 3]; D[o + 25] = b[i * 3 + 1]; D[o + 26] = b[i * 3 + 2];
++        if (!culled(it)) add(infoRuns, it);
++        continue;
++      }
++      if (culled(it)) continue;
 +      put(prog, it, xi(order.get(it), chars.get(d) / 16, infoB(it, m), sheerMode(m, i, mode),
 +                       ot ? ot[0] : tt[i * 3], ot ? ot[1] : tt[i * 3 + 1], ot ? ot[2] : tt[i * 3 + 2],
 +                       b[i * 3], b[i * 3 + 1], b[i * 3 + 2], w / 2, h / 2, m.maps[m.texOf[i]] || this._noMap()));
@@ -2616,7 +3223,9 @@ index 0000000..d8edbc0
 +      const s = d.slots[i];
 +      gl.drawElements(gl.TRIANGLES, s.count, d.indexType, s.first * d.indexSize);
 +      used.add(d);
-+    } };
++      }
++      if (T) { infoRuns.done = true; this._batchUpload(T); drawInfo(mode); }
++    };
 +    drawInfo(infoMode);
 +    gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
 +    thin(drawInfo);
@@ -2655,11 +3264,13 @@ index 0000000..d8edbc0
 +      gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
 +      gl.enable(gl.BLEND); gl.blendEquation(gl.FUNC_ADD); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
 +      gl.colorMask(true, false, false, false);
++      const neckRuns = [];
 +      for (const it of items) {
 +        const r = it.renderer, d = it.drawing;
 +        if (isMultiply(r)) continue;
 +        const m = this.model(d), l = layerOf(it, m);
-+        if (l !== 4 && l !== 1) continue;
++        if (l !== 4 && l !== 1 || culled(it)) continue;
++        if (T) { add(neckRuns, it); continue; }
 +        const prog = this._prog(variant(r), 0);
 +        put(prog, it, { lit_Info: [l === 4 ? 1 : 0, 0, 0, 0], lit_Tone: [0, 0, 0, 1], lit_Base: [0, 0, 0, 1],
 +                                  lit_View: [w / 2, h / 2, 0, 0], lit_NormalMap: this._noMap() });
@@ -2667,6 +3278,7 @@ index 0000000..d8edbc0
 +        const s = d.slots[r.index];
 +        gl.drawElements(gl.TRIANGLES, s.count, d.indexType, s.first * d.indexSize);
 +      }
++      if (T) this._batchDraw("neck", neckRuns, T, 0, { VP: VP0, view: [w / 2, h / 2], mode: -1 });
 +      gl.colorMask(true, true, true, true);
 +    }
 +    // the info again (its first output only) over a wider view (this.wide: the margin on each side, in the screen's
@@ -2687,7 +3299,9 @@ index 0000000..d8edbc0
 +        gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
 +        gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
 +        gl.enable(gl.BLEND); gl.blendEquation(gl.FUNC_ADD); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-+        const drawWide = (mode) => { pass(); for (const it of items) {
++        const wideRuns = T ? [] : null;
++        if (T) for (const it of items) if (!isMultiply(it.renderer) && !left(it, this.model(it.drawing))) add(wideRuns, it);
++        const drawWide = (mode) => { if (T) { this._batchDraw("wide", wideRuns, T, 0, { VP, view: [wide.width / 2, wide.height / 2], mode }); return; } pass(); for (const it of items) {
 +          const r = it.renderer, d = it.drawing;
 +          if (isMultiply(r)) continue;
 +          const m = this.model(d), prog = this._prog(variant(r), 0), i = r.index;
@@ -2741,11 +3355,18 @@ index 0000000..d8edbc0
 +        // same pixels as the wide's (a projection of the box alone moved its edges by rounding, half-covered pixels
 +        // of thin strands not the same)
 +        gl.viewport(r.ax - r.x0, r.ay - r.y0, W, H); gl.scissor(r.ax, r.ay, r.w, r.h);
-+        const drawTile = (mode) => { pass(); for (const it of items) {
++        // (cull) the tile's box in the screen's clip units (wideS: the wide view's scale), two pixels around it
++        r.clip = [(2 * (r.x0 - 2) / W - 1) / wideS[0], (2 * (r.y0 - 2) / H - 1) / wideS[1], (2 * (r.x1 + 2) / W - 1) / wideS[0], (2 * (r.y1 + 2) / H - 1) / wideS[1]];
++        const tileRuns = T ? [] : null;
++        if (T) for (const it of items) {
++          if (it.drawing !== r.d || isMultiply(it.renderer) || left(it, this.model(r.d)) || culled(it, r.clip)) continue;
++          add(tileRuns, it);
++        }
++        const drawTile = (mode) => { if (T) { this._batchDraw("tile", tileRuns, T, 0, { VP, view: [W / 2, H / 2], mode }); return; } pass(); for (const it of items) {
 +          const rr = it.renderer;
 +          if (it.drawing !== r.d || isMultiply(rr)) continue;
 +          const q = fast ? recOf(it) : null, m = q ? q.m : this.model(r.d), prog = q ? q.prog : this._prog(variant(rr), 0), i = rr.index;
-+          if (left(it, m)) continue;
++          if (left(it, m) || culled(it, r.clip)) continue;
 +          put(prog, it, xi(order.get(it), r.k / 16, infoB(it, m), sheerMode(m, i, mode), 0, 0, 0, 0, 0, 0, W / 2, H / 2, this._noMap()), globals);
 +          gl.bindVertexArray(q ? q.vao : this._vaoZ(r.d, m, prog));
 +          const s = r.d.slots[i];
@@ -2772,17 +3393,20 @@ index 0000000..d8edbc0
 +        for (const r of rects) {
 +          gl.viewport(r.ax - r.x0, r.ay - r.y0, W, H); gl.scissor(r.ax, r.ay, r.w, r.h);
 +          pass();
++          const bodyRuns = [];
 +          for (const it of items) {
 +            const rr = it.renderer;
 +            if (it.drawing !== r.d || isMultiply(rr)) continue;
-+            const q = fast ? recOf(it) : null, m = q ? q.m : this.model(r.d), i = rr.index;
-+            if (left(it, m) || infoLayer(it, m) !== 1) continue;
++            const q = fast && !T ? recOf(it) : null, m = q ? q.m : this.model(r.d), i = rr.index;
++            if (left(it, m) || infoLayer(it, m) !== 1 || culled(it, r.clip)) continue;
++            if (T) { add(bodyRuns, it); continue; }
 +            const prog = q ? q.prog : this._prog(variant(rr), 0);
 +            put(prog, it, xi(order.get(it), r.k / 16, infoB(it, m), sheerMode(m, i, infoMode), 0, 0, 0, 0, 0, 0, W / 2, H / 2, this._noMap()), globals);
 +            gl.bindVertexArray(q ? q.vao : this._vaoZ(r.d, m, prog));
 +            const s = r.d.slots[i];
 +            gl.drawElements(gl.TRIANGLES, s.count, r.d.indexType, s.first * r.d.indexSize);
 +          }
++          if (T) this._batchDraw("body", bodyRuns, T, 0, { VP, view: [W / 2, H / 2], mode: infoMode });
 +        }
 +      }
 +      gl.disable(gl.SCISSOR_TEST);
@@ -2792,9 +3416,12 @@ index 0000000..d8edbc0
 +    paint.bind(); pass();
 +    gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
 +    gl.blendEquation(gl.MAX); gl.blendFunc(gl.ONE, gl.ONE);
-+    for (const it of items) {
++    if (T) this._batchDraw("paint", paintRuns, T, 1, { VP: VP0, view: [w / 2, h / 2], info, size: [0, 0, 1 / w, 1 / h] });
++    else for (const it of items) {
 +      const r = it.renderer, d = it.drawing;
 +      if (!isMultiply(r)) continue;
++      used.add(d);
++      if (culled(it)) continue;
 +      const prog = this._prog(variant(r), 1);
 +      put(prog, it, { lit_Info: info, lit_Size: [order.get(it) + 0.5 / (n + 1), 0, 1 / w, 1 / h],
 +                                lit_Host: this.sides ? this._host(d, r) : [0, 0, 1, 1], lit_View: [w / 2, h / 2, 0, 0] });
@@ -2813,10 +3440,10 @@ index 0000000..d8edbc0
 +}
 diff --git a/src/story/lighting-rig.js b/src/story/lighting-rig.js
 new file mode 100644
-index 0000000..ad0f4b5
+index 0000000..63fee25
 --- /dev/null
 +++ b/src/story/lighting-rig.js
-@@ -0,0 +1,161 @@
+@@ -0,0 +1,155 @@
 +// local fork: the rig's read of a model (lighting-depth.js rigOf: the depth from its turns, its arms, its swaying hair)
 +// for the parts' lighting (lighting-parts.js model), at the model's defaults and ahead of time (rigAhead, 2026-12-09).
 +//
@@ -2826,6 +3453,7 @@ index 0000000..ad0f4b5
 +// for the page by the model (a seek, another language: not read again). A model not read yet when it is first drawn
 +// is read then, of a twin of its model at its defaults (CubismModel.twin): the same values as the worker's.
 +
++import { coreUrl } from "../live2d/cubism.js";
 +import { depthKit, rigOf } from "./lighting-depth.js";
 +
 +const KEEP = 64;                            // models kept (the oldest let go past it)
@@ -2845,13 +3473,6 @@ index 0000000..ad0f4b5
 +const keep = (key, e) => {
 +  kept.delete(key); kept.set(key, e);
 +  while (kept.size > KEEP) kept.delete(kept.keys().next().value);
-+};
-+
-+// the URL of the page's Live2D Core (the workers load it too); null without one
-+const coreUrl = () => {
-+  if (typeof document === "undefined") return null;
-+  for (const s of document.scripts) if (/live2dcubismcore(\.min)?\.js(\?|#|$)/i.test(s.src)) return s.src;
-+  return null;
 +};
 +
 +const SOURCE = (url) => `importScripts(${JSON.stringify(url)});
@@ -2980,10 +3601,10 @@ index 0000000..ad0f4b5
 +};
 diff --git a/src/story/lighting.js b/src/story/lighting.js
 new file mode 100644
-index 0000000..af83427
+index 0000000..f5b49f5
 --- /dev/null
 +++ b/src/story/lighting.js
-@@ -0,0 +1,2611 @@
+@@ -0,0 +1,2785 @@
 +import { UnityProgram } from "../engine/glsl.js";
 +import { untracked } from "../engine/gltrack.js";
 +import { GLTarget } from "../engine/texture.js";
@@ -3116,6 +3737,8 @@ index 0000000..af83427
 +// figure's end; fading out above the chin (uSideY, uv: the head is not shaded), by uSideK; its edge uSideSoft px wide
 +uniform vec2 uSideB[8]; uniform vec2 uSideN[8]; uniform float uSideY[8]; uniform float uSideK[8]; uniform float uSideSoft0;
 +uniform vec2 uNeckX[8]; uniform vec2 uNeckY[8];
++// (uNape) the same box, down to where the neck widens into the shoulders only (neckColumn: lighting.js _neckColumn)
++uniform vec2 uNapeX[8]; uniform vec2 uNapeY[8];
 +// (uOrdAll) the figure's middle and its neck's width (uv) for the hair's lit side: the neck's, or without one known (野乃花
 +// child_casual_spring_01_still) the middle of the figure at its chin and 0.16 of its width (as the necks measured); 0 0 none
 +uniform vec2 uMidX[8];
@@ -3148,6 +3771,18 @@ index 0000000..af83427
 +// user's, 2026-12-15: 燈's hand in the bye pose shaded all over, a lump of band on her forearm from the wrist to the
 +// back of the hand, the body's band by the elbow cut away
 +uniform float uThinArm; uniform float uArmTop; uniform float uBodyArm;
++// (armAcross) which way each figure's forearms go from their hands on the screen: the x of it (its length 1; the left's,
++// the right's), 0 not known. A forearm going off to the side away from the light, lying across the body, has no outline
++// there against its own body, the hand neither (armK): the back of such a hand had a round lump of band, the wrist and
++// the cuff after it lit (祥子 casual_spring_01 kime, the user's, 2026-12-19). One near upright keeps its band: one shade
++// from the hand down the cuff and the sleeve (燈 casual_spring_01 kime, the light from the right). The whole arm the
++// same: told pixel by pixel, a lump was left on the middle of the forearm (そよ casual_spring_01)
++uniform vec2 uArmX[8];
++// (sideLightHair: the bands lit, sideLight) the share of a lock's or a strand's own width lit, from its edge toward the
++// light (up to the face or the ear by it: those count as the head hair on the rays, not here); 0 off. A lock about as
++// wide as the band, hanging before the ear, had been lit all over from the ear's top down, no shade on it, its upper
++// end cut straight (汐見 蛍 live_01, the user's, 2026-12-19)
++uniform float uHairLit;
 +uniform float uOthLit;   // (overLitSkip) the ray toward the light (gLitRay) not ending its part where the other begins
 +// (rayHit) this ray toward the light: the outline toward it (the lit half of a narrow part, bandAt), not the band's
 +bool gLitRay = false;  // (armOverSeen) past the other arm, this one looked for between the last two steps (rayHit)   // (armOverFar) the other arm's start an outline only on the figure's far side (farW)
@@ -3287,6 +3922,7 @@ index 0000000..af83427
 +bool gHandOn = false, gPropOn = false;
 +// (uThinArm) this pixel an arm's: the share; (uBodyArm) this pixel the body's
 +float gThin = 0.0; bool gBodyArm = false;
++bool gHairLit = false;   // (uHairLit) this pixel the hair's, the bands lit: gThin its share
 +// how much of the layer lay of the character ch is at q (a layer in front counts as this one). Another figure, in front
 +// of it or behind it, not (wideAt: with each figure on its own, none there; where one in front covers this one, its
 +// edge the outline: counted as this one, the band was taken from wherever this one showed again past it, or none:
@@ -3422,14 +4058,21 @@ index 0000000..af83427
 +}
 +// (uOthSeen) where this layer ends along ray past t (16 steps over a band's width, the last halved 4 times; past
 +// 1 no band); -1 not within it
++// (uHairLit, the hair) its own part's: the face and the ear an end too, and as far as a lock its share of which is the
++// band's width
++float ownEndAt(vec2 q, float ch, float lay) {
++  float m = mineAt(q, ch, lay);
++  if (gHairLit && m > 0.0) { vec4 S = wideAt(q, ch); if (S.a >= 0.3 && abs(layerOf(S.b / S.a) - 2.0) < 0.5) m = 0.0; }
++  return m;
++}
 +float armEnd(vec2 st, vec2 ray, float t, float ch, float lay) {
-+  float t0 = t;
++  float t0 = t, span = gHairLit ? 1.0 / max(gThin, 0.1) : 1.0;
 +  for (int j = 1; j <= 16; j++) {
-+    float t1 = t + float(j) / 16.0;
-+    if (mineAt(st + ray * uPx * uEdgeShadeW * t1, ch, lay) < 0.5) {
++    float t1 = t + span * float(j) / 16.0;
++    if (ownEndAt(st + ray * uPx * uEdgeShadeW * t1, ch, lay) < 0.5) {
 +      for (int b = 0; b < 4; b++) {
 +        float tm = 0.5 * (t0 + t1);
-+        if (mineAt(st + ray * uPx * uEdgeShadeW * tm, ch, lay) >= 0.5) t0 = tm; else t1 = tm;
++        if (ownEndAt(st + ray * uPx * uEdgeShadeW * tm, ch, lay) >= 0.5) t0 = tm; else t1 = tm;
 +      }
 +      return 0.5 * (t0 + t1);
 +    }
@@ -3457,10 +4100,12 @@ index 0000000..af83427
 +  // on) its own body is an outline after all: a hand in front of the body there shaded as the forearm leading to it
 +  // (it had been cut off straight across at the wrist, where the forearm's side met the body instead of what lies
 +  // behind it: the hand lit, floating over the shade; 燈, 2026-12-05). On the lit side none, as before
-+  float farW = 0.0;
++  float farW = 0.0, armT = 0.0;   // (armT: how much an arm lying across, uArmX)
 +  if (arm && (ray.x > 0.0) == (gDir.x < 0.0) && uNeckX[gK].y > uNeckX[gK].x) {
 +    float nw = (uNeckX[gK].y - uNeckX[gK].x) / uPx.x;
 +    farW = smoothstep(0.0, 0.5 * nw, ray.x * (st.x - 0.5 * (uNeckX[gK].x + uNeckX[gK].y)) / uPx.x);
++    if (gSide > 0.5) armT = smoothstep(0.45, 0.62, ray.x * (gSide < 1.5 ? uArmX[gK].x : uArmX[gK].y));
++    farW *= 1.0 - armT;
 +  }
 +  // (uArmSide, an arm; uHandHair, the hair) the other arm, or a hand, drawn over it on the ray (oth; from oS, overAt):
 +  // gone over as it (mineAt) where this layer shows again past it; where not, its outline is under it, taken where
@@ -3572,7 +4217,7 @@ index 0000000..af83427
 +        float z = g < 0.0 ? 0.0 : 1.0 - smoothstep(max(uEdgeGap.x, 0.75 * reach), reach, g);
 +        // (the gap closed in, wider than that or as wide as the band's fade: none either)
 +        if (z < 0.999 && enclosed(qe, ray, ch, 0.25 / uPx.y)) z = 1.0;
-+        return vec3(h, -1.0, z * (1.0 - farW));
++        return vec3(h, -1.0, max(z * (1.0 - farW), armT > 0.0 && uBodyArm > 0.5 && bodyUnder(qe, ch) > 0.5 ? armT : 0.0));
 +      }
 +      float wb = g < 0.0 ? 0.0 : 1.0 - smoothstep(uEdgeGap.x, uEdgeGap.y, g);
 +      // (hairSkip) a lock over it up to its outline not counted; its outline as far as counted (he)
@@ -3766,6 +4411,8 @@ index 0000000..af83427
 +  { float l0 = layerOf(me.b); bool hr = gSide < 0.5 && (l0 < 0.5 || abs(l0 - 5.0) < 0.5 || abs(l0 - 8.0) < 0.5);
 +    gBodyArm = uBodyArm > 0.5 && abs(l0 - 1.0) < 0.5;
 +    gThin = uThinArm > 0.0 && abs(l0 - 6.0) < 0.5 ? uThinArm : 0.0;
++    // (not 8: the flowers and ribbons on the hair are there)
++    gHairLit = hr && l0 < 7.5 && uHairLit > 0.0; if (gHairLit) gThin = uHairLit;
 +    gHandOn = hr && mod(uHandHair, 2.0) > 0.5; gPropOn = hr && uHandHair > 1.5; gOverOn = gSide > 0.5 || gHandOn || gPropOn; }
 +  float eRaw = 0.0, napeS = 0.0;
 +  // (uWhy) the raw shade by rule: the first outline across, one past a gap across, the true distance; the shade at
@@ -3930,9 +4577,9 @@ index 0000000..af83427
 +          // the hand shaded all over, 2026-12-15). Never more than the band as it was
 +          if (gThin > 0.0 && bRow > 0.0) {
 +            float fF = armEnd(st, ray, 0.0, me.g, layE), fL = armEnd(st, -ray, 0.0, me.g, layE);
-+            if (fF > 0.0 && fL > 0.0 && fF + fL < 1.0) {
++            if (fF > 0.0 && fL > 0.0 && (gHairLit || fF + fL < 1.0)) {
 +              float wd = fF + fL, bt = smoothstep(0.05, lo, 1.0 - fF / max(gThin * wd, 0.02));
-+              bRow = min(bRow, mix(bt, 1.0, smoothstep(0.6, 1.0, wd)));
++              bRow = min(bRow, gHairLit ? bt : mix(bt, 1.0, smoothstep(0.6, 1.0, wd)));
 +            }
 +          }
 +          sumE += wt * bRow; sumW += wt;
@@ -3988,7 +4635,7 @@ index 0000000..af83427
 +      e = max(e, fvE);
 +      float napeE = 0.0;
 +      if (uNape > 0.001 && abs(layE) < 0.5) {
-+        vec2 NX = uNeckX[k], NY = uNeckY[k];
++        vec2 NX = uNapeX[k], NY = uNapeY[k];
 +        vec2 MX = NX.y > NX.x ? vec2(0.5 * (NX.x + NX.y), NX.y - NX.x) : uMidX[k];
 +        if (MX.y > 0.0 && (NY.y > NY.x || uSideY[k] > 0.0)) {
 +          vec2 np = vUv / uPx;
@@ -4651,6 +5298,29 @@ index 0000000..af83427
 +  return h;
 +};
 +
++// (_neckColumn) of a neck's rows from its top down (their left and right, their heights yOf): [left, right, bottom] down to
++// where it widens to NECK_FLARE of its waist, or null where it does not
++const NECK_FLARE = 1.4;
++export const neckColumnOf = (lo, hi, yOf) => {
++  const N = lo.length, w = (r) => Math.max(hi[r] - lo[r], 0);
++  let r = 0;
++  while (r < N && !(w(r) > 0)) r++;
++  while (r + 1 < N && w(r + 1) >= w(r)) r++;                         // its top, up to the widest behind the jaw
++  if (r > N / 2) return null;                                        // only ever wider: no waist, no column in it
++  let waist = w(r), x0 = Infinity, x1 = -Infinity;
++  for (let q = 0; q <= r; q++) if (w(q) > 0) { x0 = Math.min(x0, lo[q]); x1 = Math.max(x1, hi[q]); }
++  for (r++; r < N; r++) {
++    const v = w(r);
++    if (!(v > 0)) return null;
++    if (v > NECK_FLARE * waist) {
++      const u = w(r - 1), t = Math.min(1, Math.max(0, (NECK_FLARE * waist - u) / Math.max(v - u, 1e-9)));
++      return [x0, x1, yOf(r - 1) + (yOf(r) - yOf(r - 1)) * t];
++    }
++    waist = Math.min(waist, v); x0 = Math.min(x0, lo[r]); x1 = Math.max(x1, hi[r]);
++  }
++  return null;
++};
++
 +export class StoryLighting {
 +  constructor(gl) {
 +    this.gl = gl;
@@ -4660,6 +5330,11 @@ index 0000000..af83427
 +    this.read = null;                       // the last background read (analyzeBackground + the stage)
 +    this.stage = null;                      // the resolved light of the stage (resolveStage)
 +    this._readKey = ""; this._readAt = 0;
++    this.readAsync = false;                 // the background read back without waiting for the GPU (setLighting readAsync; _readBackground)
++    this._readWait = null;                  // (readAsync) the read on its way
++    this.shadeOnce = false;                 // the edge shade worked out once a frame, not for each offscreen group again (setLighting shadeOnce)
++    this._once = null;                      // (shadeOnce) this frame's: {V, field, eSm}
++    this.cull = false;                      // the parts wholly out of the picture not drawn (setLighting cull; renderer.js _clipBox)
 +    this.cur = null;                        // the eased values
 +    this._last = 0;
 +    this.progs = null; this.rt = {};
@@ -4688,8 +5363,11 @@ index 0000000..af83427
 +                                            // the layers drawn over it its own way, a small change); false: every pixel
 +                                            // its 5 rows (setLighting edgeRows)
 +    this.thinArm = 0;                       // (thinArm) an arm narrower than the band: the band this share of it (uThinArm; 0 off)
++    this.armAcross = false;                 // an arm lying across the body from the far side: no band against the body (uArmX)
++    this.neckColumn = false;                // the neck's box to where it widens into the shoulders (_neckColumn)
 +    this.armTopEdge = false;                // (armTopEdge) an arm's top lying across the body no outline (uArmTop)
 +    this.bodyArmEdge = false;               // (bodyArmEdge) the body under an arm measured by the body alone (uBodyArm, CharBody)
++    this.sideLightHair = 0;                 // (sideLight) the share of a lock's width lit (uHairLit); 0 the whole band
 +    this.overLitSkip = false;               // (armSides, handOverHair) not on the ray toward the light (uOthLit)
 +    this.armOverSeen = false;               // (armSides) the arm looked for past the other between the last steps (uOthSeen)
 +    this.armOverFar = false;                // (armSides) the other arm over an arm its outline only on the far side (uOthFar)
@@ -4742,7 +5420,7 @@ index 0000000..af83427
 +
 +  // local fork (the parts editor, docs/parts-editor.md): parts, the hand-made layers (app/parts-manual.json;
 +  // lighting-parts.js setOverrides)
-+  configure({ mode, rules, moment, style, depth, side, why, parts, order, size, nape, hair, hairLight, whole, both, bothW, bothTilt, bothSide, armTone, bothLitK, bothLitSoft, sideBoth, sideBothK, cloth, clothLight, lean, edgeHalf, direct, depthUsed, edgeFlat, edgeRows, drawPlan, drawPlanCode, armToneHue, armSides, handOverHair, propOverHair, bodyTone, propTone, faceTone, partsLite, compileAsync, rigAhead, shareShaders, neckFirstFrame, neckByLayer, sheerParts, armOverFar, armOverSeen, overLitSkip, thinArm, armTopEdge, bodyArmEdge, ears, setModels } = {}) {
++  configure({ mode, rules, moment, style, depth, side, why, parts, order, size, nape, hair, hairLight, whole, both, bothW, bothTilt, bothSide, armTone, bothLitK, bothLitSoft, sideBoth, sideBothK, cloth, clothLight, lean, edgeHalf, direct, depthUsed, edgeFlat, edgeRows, drawPlan, drawPlanCode, armToneHue, armSides, handOverHair, propOverHair, bodyTone, propTone, faceTone, partsLite, compileAsync, rigAhead, shareShaders, neckFirstFrame, neckByLayer, sheerParts, armOverFar, armOverSeen, overLitSkip, sideLightHair, thinArm, armTopEdge, armAcross, neckColumn, readAsync, shadeOnce, cull, batch, bodyArmEdge, ears, setModels } = {}) {
 +    // (local fork, 2026-12-10) setModels: the names of the models whose parts are set by hand, or null (all): the
 +    // others get no side shade, edge shade (nor its nape and hair edge) and no hand-set hair shade colour, the
 +    // background's light and shadow colours, rim and bounce as before (docs/languages-and-updates.md 8.3)
@@ -4777,9 +5455,16 @@ index 0000000..af83427
 +    if (handOverHair !== undefined) { this.handOverHair = !!handOverHair; this.cur = null; }
 +    if (armOverFar !== undefined) { this.armOverFar = !!armOverFar; this.cur = null; }
 +    if (armOverSeen !== undefined) { this.armOverSeen = !!armOverSeen; this.cur = null; }
++    if (sideLightHair !== undefined) { this.sideLightHair = clamp(Number(sideLightHair) || 0, 0, 1); this.cur = null; }
 +    if (overLitSkip !== undefined) { this.overLitSkip = !!overLitSkip; this.cur = null; }
 +    if (ears !== undefined) { this.parts.ears = !!ears; this.cur = null; }
 +    if (thinArm !== undefined) { this.thinArm = Number(thinArm) || 0; this.cur = null; }
++    if (armAcross !== undefined) { this.armAcross = !!armAcross; this.cur = null; }
++    if (neckColumn !== undefined) this.neckColumn = !!neckColumn;
++    if (readAsync !== undefined) this.readAsync = !!readAsync;
++    if (shadeOnce !== undefined) this.shadeOnce = !!shadeOnce;
++    if (cull !== undefined) this.cull = this.parts.cull = !!cull;
++    if (batch !== undefined) this.parts.batch = !!batch;
 +    if (armTopEdge !== undefined) { this.armTopEdge = !!armTopEdge; this.cur = null; }
 +    if (bodyArmEdge !== undefined) { this.bodyArmEdge = this.parts.bodyTiles = !!bodyArmEdge; this.cur = null; }
 +    if (propOverHair !== undefined) { this.propOverHair = !!propOverHair; this.cur = null; }
@@ -4937,7 +5622,7 @@ index 0000000..af83427
 +    return b;
 +  }
 +
-+  release() { for (const t of Object.values(this.rt)) if (t) t.release(); this.rt = {}; this.parts.release(); this.views = null; }
++  release() { this._readDrop(); this._once = null; for (const t of Object.values(this.rt)) if (t) t.release(); this.rt = {}; this.parts.release(); this.views = null; }
 +
 +  // a character loaded (StoryRenderer.addCharacter): (rigAhead) its rig read ahead in a worker (lighting-rig.js)
 +  prefetch(ch) { if (this.parts.rigAhead && this.mode && !this.failed) prefetchRig(ch); }
@@ -4990,18 +5675,54 @@ index 0000000..af83427
 +  // colour or the camera changes (at most 4 times a second).
 +  _readBackground(R, frame) {
 +    const sc = R.scene, bg = sc.background, st = sc.session.stage;
-+    if (!bg.active || !bg.sprite) { this.read = null; this.stage = null; this._readKey = ""; return; }
++    if (!bg.active || !bg.sprite) { this._readDrop(); this.read = null; this.stage = null; this._readKey = ""; return; }
 +    const cam = sc.camera.transform.worldPosition(), c = bg.color, q = (v) => Math.round(v * 20);
 +    const key = [st ? st.name : "", bg.sprite.id, q(c.r), q(c.g), q(c.b), q(cam.x), q(cam.y), q(cam.z)].join(",");
-+    const now = performance.now();
++    const now = performance.now(), gl = this.gl, of = `${st ? st.name : ""},${bg.sprite.id}`;
++    // (readAsync) the read on its way: taken once the GPU has it, dropped when the background or the rules changed
++    const W = this._readWait;
++    if (W && (W.of !== of || this._readKey === "")) this._readDrop();
++    else if (W && this._readAt !== Infinity && gl.getSyncParameter(W.sync, gl.SYNC_STATUS) === gl.SIGNALED) {
++      const px = new Uint8Array(W.w * W.h * 4);
++      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, W.buf); gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, px); gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
++      this._readDrop();
++      this._readTake(st, px, W.w, W.h);
++    }
 +    if (key === this._readKey || now - this._readAt < 250) return;
-+    this._readKey = key; this._readAt = now;
-+    const gl = this.gl, aspect = R.size.w / R.size.h, h = 40, w = Math.max(8, Math.round(h * aspect));
++    if (this._readWait) return;
++    // a background's first read waits for it (its light from its first frame on); again as the camera moves over it or
++    // its colour changes, not: the wait was for all the GPU had to draw, 60 to 140 ms each time with three or four
++    // figures (10020, the masquerade, 2026-12-19), and the values are eased anyway
++    const later = this.readAsync && this._readKey !== "" && !!this.read && this._readOf === of;
++    this._readKey = key; this._readAt = now; this._readOf = of;
++    const aspect = R.size.w / R.size.h, h = 40, w = Math.max(8, Math.round(h * aspect));
 +    const t = this._target("Read", w, h, false);
 +    t.bind(); gl.clearColor(0, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT);
 +    R._drawList(R._backgroundItems(), frame);
++    t.bind();
++    if (later) {
++      const buf = gl.createBuffer();
++      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, buf); gl.bufferData(gl.PIXEL_PACK_BUFFER, w * h * 4, gl.STREAM_READ);
++      gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, 0);
++      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
++      this._readWait = { of, buf, w, h, sync: gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0) };
++      gl.flush();
++      return;
++    }
 +    const px = new Uint8Array(w * h * 4);
-+    t.bind(); gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, px);
++    gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, px);
++    this._readTake(st, px, w, h);
++  }
++
++  // (readAsync) the read on its way let go
++  _readDrop() {
++    const W = this._readWait;
++    if (!W) return;
++    this._readWait = null;
++    this.gl.deleteSync(W.sync); this.gl.deleteBuffer(W.buf);
++  }
++
++  _readTake(st, px, w, h) {
 +    const prof = st && st.volumeProfiles && st.volumeProfiles[0];
 +    const category = prof && prof.name ? prof.name.replace(/^adv_bkg_posteffect_/, "").replace(/_\d+$/, "") : null;
 +    this.read = { stage: st ? st.name : null, category, ...analyzeBackground(px, w, h) };
@@ -5084,10 +5805,15 @@ index 0000000..af83427
 +    const k = 1 - Math.exp(-dt / 0.6);
 +    if (!this.cur) { this.cur = JSON.parse(JSON.stringify(T)); return; }
 +    const c = this.cur;
++    // (edgeShadeSide: which way the edge shade is worked out, not an amount) taken at once, the last one kept while the
++    // shade fades out. Eased 0 to 3 it was none of the ways passOf's programs are for on the way: the whole FS_PARTS
++    // was made in the story (Direct3D 11: minutes, the page frozen, then the context lost; 10997, 2026-12-19)
++    const way = T.edgeShade > 0.001 || !(c.edgeShade > 0.001) ? T.edgeShadeSide : c.edgeShadeSide;
 +    for (const key of Object.keys(T)) {
 +      if (Array.isArray(T[key])) c[key] = c[key].map((v, i) => lerp(v, T[key][i], k));
 +      else c[key] = lerp(c[key], T[key], k);
 +    }
++    c.edgeShadeSide = way;
 +    const dl = Math.hypot(c.dir[0], c.dir[1]) || 1;
 +    c.dir = [c.dir[0] / dl, c.dir[1] / dl];
 +  }
@@ -5180,6 +5906,7 @@ index 0000000..af83427
 +      }
 +      L.box = this._boxOf(R, it, L.geo);
 +      L.neck = this._neckBox(R, it);
++      L.fore = this.armAcross ? this._forearms(R, it) : null;
 +      L.tile = this._tileOf(R, it, L.geo);
 +      L.unit = this._unitOf(R, it);
 +    }
@@ -5307,7 +6034,64 @@ index 0000000..af83427
 +    if (!(x1 > x0 && y1 > y0)) return null;
 +    const a = this._toScreen(R, M, x0, y0), b = this._toScreen(R, M, x1, y1);
 +    if (!a || !b) return null;
-+    return [Math.min(a[0], b[0]), Math.max(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[1], b[1])];
++    const box = [Math.min(a[0], b[0]), Math.max(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[1], b[1])];
++    if (this.neckColumn) {
++      const g = this._neckColumn(it, isNeck, y0, y1), p = g && this._toScreen(R, M, g[0], g[2]), q = g && this._toScreen(R, M, g[1], y1);
++      if (p && q) box.col = [Math.min(p[0], q[0]), Math.max(p[0], q[0]), Math.min(p[1], q[1]), Math.max(p[1], q[1])];
++    }
++    return box;
++  }
++
++  // (armAcross) which way the forearms go from the hands on the screen now: the x (its length 1) of the left's, the
++  // right's; 0 not known. From the middle of the hand shown (the parts the arms' parameters switch) to the forearm's
++  // (what the elbow turns, by how far it moves; lighting-depth.js rigOf)
++  _forearms(R, it) {
++    const d = it.gl, m = this.parts && this.parts.models && this.parts.models.get(d), r0 = it.ch.renderers[0], out = [0, 0];
++    if (!m || !m.arm || !m.hand || !m.fore || !r0 || !R.vp) return out;
++    const P = d.positions, M = r0.transform.localToWorld();
++    for (let j = 0; j < 2; j++) {
++      const H = [0, 0, 0], F = [0, 0, 0];
++      let top = 0;
++      it.ch.renderers.forEach((r, i) => { if (m.arm[i] === j + 2 && !m.hand[i]) top = Math.max(top, m.fore[i]); });
++      it.ch.renderers.forEach((r, i) => {
++        if (m.arm[i] !== j + 2 || !r.enabled || !(r.opacity > 0.05)) return;
++        const A = m.hand[i] ? H : F, w = m.hand[i] ? 1 : m.fore[i] > 0.5 * top ? m.fore[i] : 0;
++        if (!(w > 0)) return;
++        const s = d.slots[i], end = (s.base + r.uvs.length / 2) * 2;
++        for (let k = s.base * 2; k < end; k += 2) { A[0] += w * P[k]; A[1] += w * P[k + 1]; A[2] += w; }
++      });
++      if (!(H[2] > 0 && F[2] > 0)) continue;
++      const a = this._toScreen(R, M, H[0] / H[2], H[1] / H[2]), b = this._toScreen(R, M, F[0] / F[2], F[1] / F[2]);
++      if (!a || !b) continue;
++      const x = (b[0] - a[0]) * R.size.w, y = (b[1] - a[1]) * R.size.h, l = Math.hypot(x, y);
++      if (l > 1e-3) out[j] = x / l;
++    }
++    return out;
++  }
++
++  // (neckColumn) the neck's own column where its parts go on down to the collarbones (an open collar: their box twice
++  // as wide, its bottom on the chest): [left, right, bottom] (model units), or null where they end above that (a closed
++  // collar: their box is it). By rows down from the top: its widest behind the jaw, its waist under the chin, then
++  // where it is NECK_FLARE of the waist wide the shoulders begin. With the whole box the oval of shade on the back hair
++  // lay under the clothes, none of it by the neck (祥子 casual_spring_01, the user's, 2026-12-19)
++  _neckColumn(it, isNeck, y0, y1) {
++    const d = it.gl, P = d.positions, N = 32, H = y1 - y0, lo = new Float64Array(N).fill(Infinity), hi = new Float64Array(N).fill(-Infinity);
++    const yOf = (r) => y1 - (r + 0.5) / N * H;
++    it.ch.renderers.forEach((r, i) => {
++      if (!isNeck(i) || !r.enabled || !(r.opacity > 0.05)) return;
++      const b = d.slots[i].base, ix = r.indices;
++      for (let t = 0; t < ix.length; t++) {
++        const j = (b + ix[t]) * 2, k = (b + ix[t % 3 === 2 ? t - 2 : t + 1]) * 2, ya = P[j + 1], yb = P[k + 1];
++        if (ya === yb) continue;
++        const r0 = Math.max(0, Math.ceil((y1 - Math.max(ya, yb)) / H * N - 0.5)), r1 = Math.min(N - 1, Math.floor((y1 - Math.min(ya, yb)) / H * N - 0.5));
++        for (let q = r0; q <= r1; q++) {
++          const x = P[j] + (P[k] - P[j]) * (yOf(q) - ya) / (yb - ya);
++          if (x < lo[q]) lo[q] = x;
++          if (x > hi[q]) hi[q] = x;
++        }
++      }
++    });
++    return neckColumnOf(lo, hi, yOf);
 +  }
 +
 +  // the body's left and right (model units) between the heights ya and yb: the shown parts (enabled, not faded out)
@@ -5338,7 +6122,7 @@ index 0000000..af83427
 +    const c = this.cur, dirs = new Float32Array(16), keys = new Float32Array(8), ons = new Float32Array(8);
 +    const xd = new Float32Array(32), xk = new Float32Array(16);
 +    const sb = new Float32Array(16), sn = new Float32Array(16), sy = new Float32Array(8), sk = new Float32Array(8), ek = new Float32Array(8);
-+    const nx = new Float32Array(16), ny = new Float32Array(16), mx = new Float32Array(16), cs = new Float32Array(8).fill(1), hl = new Float32Array(8);
++    const nx = new Float32Array(16), ny = new Float32Array(16), cx = new Float32Array(16), cy = new Float32Array(16), ax2 = new Float32Array(16), mx = new Float32Array(16), cs = new Float32Array(8).fill(1), hl = new Float32Array(8);
 +    // (both) the two passes' directions and widths (FS_PARTS uBothW), this.bothU
 +    const bdA = new Float32Array(16), bdB = new Float32Array(16), bwA = new Float32Array(8).fill(1), bwB = new Float32Array(8).fill(1);
 +    const both = this._both(), blend = this._blend(), br = new Float32Array(8).fill(1), bm = new Float32Array(8).fill(1);
@@ -5387,8 +6171,11 @@ index 0000000..af83427
 +        sn[k * 2] = sg * Math.cos(SIDE_TILT); sn[k * 2 + 1] = Math.sin(SIDE_TILT);
 +        sk[k] = clamp(c.side * SIDE_DEEP, 0, 1) * clamp((hx - 0.25) / 0.45, 0, 1);
 +      }
++      if (this.armAcross && L && L.fore) ax2.set(L.fore, k * 2);
 +      if (L && L.box) {
 +        sy[k] = L.box.chin;
++        const C = L.neck && (L.neck.col || L.neck);              // (neckColumn) the nape's: its column
++        if (C) { cx[k * 2] = C[0]; cx[k * 2 + 1] = C[1]; cy[k * 2] = C[2]; cy[k * 2 + 1] = C[3]; }
 +        if (L.neck) { nx[k * 2] = L.neck[0]; nx[k * 2 + 1] = L.neck[1]; ny[k * 2] = L.neck[2]; ny[k * 2 + 1] = L.neck[3]; }
 +        if (L.neck) { mx[k * 2] = (L.neck[0] + L.neck[1]) / 2; mx[k * 2 + 1] = L.neck[1] - L.neck[0]; }
 +        else if (L.box.w > 0) { mx[k * 2] = L.box.mid; mx[k * 2 + 1] = MID_NECK_W * L.box.w; }
@@ -5399,6 +6186,8 @@ index 0000000..af83427
 +      }
 +    }
 +    this.bothU = both || blend || sideLit ? { a: { ...(sideLit ? { uDir: [-c.dir[0], c.dir[1]] } : {}), "uDirs[0]": { v2: bdA }, "uBothW[0]": { v1: bwA } }, b: { "uDirs[0]": { v2: bdB }, "uBothW[0]": { v1: bwB } }, lit: litAny && sideLit !== 1 } : null;
++    this.armU = { "uArmX[0]": { v2: ax2 } };
++    this.napeU = { "uNapeX[0]": { v2: cx }, "uNapeY[0]": { v2: cy } };
 +    return { "uBothW[0]": { v1: new Float32Array(8).fill(1) }, "uBothR[0]": { v1: br }, "uBothM[0]": { v1: bm }, "uDirs[0]": { v2: dirs }, "uKeys[0]": { v1: keys }, "uOn[0]": { v1: ons }, "uXDirs[0]": { v2: xd },
 +             "uXKeys[0]": { v1: xk }, "uSideB[0]": { v2: sb }, "uSideN[0]": { v2: sn }, "uSideY[0]": { v1: sy },
 +             "uSideK[0]": { v1: sk }, "uEdgeK[0]": { v1: ek },
@@ -5421,7 +6210,7 @@ index 0000000..af83427
 +      this.parts.tiles = this.perChar && this.parts.wide > 0 ? new Map([...this.chars].filter(([, L]) => L.tile).map(([d, L]) => [d, L.tile])) : null;
 +      try { this.views = this.parts.draw(R, frame); } catch (e) { console.warn(e); this.style = "outline"; }  // the outline instead
 +      // (neckFirstFrame) the necks' boxes of the models as drawn now (_charLights took them before: none yet the first frame)
-+      if (this.views && this.neckFirstFrame) for (const it of R.characters) { const L = it.gl && this.chars.get(it.gl); if (L) L.neck = this._neckBox(R, it); }
++      if (this.views && this.neckFirstFrame) for (const it of R.characters) { const L = it.gl && this.chars.get(it.gl); if (L) { L.neck = this._neckBox(R, it); L.fore = this.armAcross ? this._forearms(R, it) : null; } }
 +    }
 +    if (this.views) return this.views.info;
 +    const gl = this.gl, t = this._target("Mask", R.size.w, R.size.h);
@@ -5446,7 +6235,11 @@ index 0000000..af83427
 +    const gl = this.gl, c = this.cur, h = R.size.h;
 +    const px = [1 / R.size.w, 1 / R.size.h], V = this.views, cu = this._charUniforms(V, on);
 +    const sk = this._scaleMax(), bw = h * c.edgeShadeW * sk;   // the largest character's factor and edge shade (px)
-+    const field = V && V.wide && c.edgeShade > 0.001 && c.edgeShadeSide > 1.5 ? this._edgeField(V, bw * (this._both() ? 1 + this.bothTilt : 1)) : null;
++    // (shadeOnce) the offscreen composite's groups (each of its own blur) light the frame one after another: the edge
++    // shade is every figure's in one target, its smoothing within each figure, so the first group's is the others' too
++    // (worked out for each of them again: 18 ms a group, 10020's masquerade)
++    const share = this.shadeOnce && V && !this.why && !this.edgeFlat, once = share && this._once && this._once.V === V ? this._once : null;
++    const field = once ? once.field : V && V.wide && c.edgeShade > 0.001 && c.edgeShadeSide > 1.5 ? this._edgeField(V, bw * (this._both() ? 1 + this.bothTilt : 1)) : null;
 +    // the neck's shape (FS_PARTS neckKeep: no shade computed on it)
 +    const neck = V && V.neck ? V.neck : null;
 +    const pu = V && { uPx: px, uDir: c.dir, uCast0: h * c.cast, uEps: 0.5 / (V.order + 1),
@@ -5461,7 +6254,7 @@ index 0000000..af83427
 +                      uCharOn: V.cwide ? 1 : 0, "uTileW[0]": { v4: V.tileW || new Float32Array(32) },
 +                      "uTileA[0]": { v4: V.tileA || new Float32Array(32) },
 +                      uFieldSize: V.cwide ? [V.cwide.width, V.cwide.height] : V.wide ? [V.wide.width, V.wide.height] : [1, 1],
-+                      uNeckOn: neck ? 1 : 0, uNape: this._sideLit() ? 0 : this.nape, uNapeBand: this._split() ? 1 : 0, uBothPass: 0, uFlatOn: 0, uFlatB: 1, uRowOn: 0, uRowSize: [1, 1], uArmSide: this.armSides ? 1 : 0, uOthFar: this.armOverFar ? 1 : 0, uOthSeen: this.armOverSeen ? 1 : 0, uOthLit: this.overLitSkip ? 1 : 0, uThinArm: this.thinArm, uArmTop: this.armTopEdge ? 1 : 0, uBodyArm: this.bodyArmEdge && V.cbody ? 1 : 0, uHandHair: (this.handOverHair ? 1 : 0) + (this.propOverHair ? 2 : 0), uBothLitK: this.bothLitK, uBothLitSoft: this.bothLitSoft, uEdgeHair: this.hair, uHairLight: this.hairLight, uEdgeCloth: this.cloth, uClothLight: this.clothLight, ...cu };
++                      uNeckOn: neck ? 1 : 0, uNape: this._sideLit() ? 0 : this.nape, uNapeBand: this._split() ? 1 : 0, uBothPass: 0, uFlatOn: 0, uFlatB: 1, uRowOn: 0, uRowSize: [1, 1], uArmSide: this.armSides ? 1 : 0, uOthFar: this.armOverFar ? 1 : 0, uOthSeen: this.armOverSeen ? 1 : 0, uOthLit: this.overLitSkip ? 1 : 0, uHairLit: this._sideLit() ? this.sideLightHair : 0, uThinArm: this.thinArm, uArmTop: this.armTopEdge ? 1 : 0, uBodyArm: this.bodyArmEdge && V.cbody ? 1 : 0, uHandHair: (this.handOverHair ? 1 : 0) + (this.propOverHair ? 2 : 0), uBothLitK: this.bothLitK, uBothLitSoft: this.bothLitSoft, uEdgeHair: this.hair, uHairLight: this.hairLight, uEdgeCloth: this.cloth, uClothLight: this.clothLight, ...cu };
 +    const pt = V && [["uInfo", V.info], ["uTone", V.tone], ["uPaint", V.paint], ["uBase", V.base], ["uNorm", V.depth],
 +                     ["uSoft", c.edge > 0.001 ? this._soft(R, V.info) : V.info], ["uWide", V.wide || V.info],
 +                     ["uField", field || V.info], ["uNeckM", neck || V.info], ["uCWide", V.cwide || V.info], ["uCBody", V.cbody || V.cwide || V.info]];
@@ -5474,27 +6267,29 @@ index 0000000..af83427
 +    const whole = c.form > 0.001 || c.edge > 0.001 || !!flat;   // (the trials: passOf's programs are without them)
 +    // the edge shade on its own, smoothed by EDGE_SMOOTH of its width (FS_PARTS uEPass)
 +    let eSm = null;
-+    if (V && c.edgeShade > 0.001) {
++    if (once) eSm = once.eSm;
++    else if (V && c.edgeShade > 0.001) {
 +      // (edgeHalf) at half the size: the rays' pass, the most of the GPU's work with the edge shade, on a quarter of the pixels
 +      const half = this.edgeHalf, eT = this._target("EShade", half ? Math.ceil(R.size.w / 2) : R.size.w, half ? Math.ceil(R.size.h / 2) : R.size.h);
 +      // (both) the far side of the light (or of the side taken for it: bothU) at its width, then again with the light
 +      // mirrored left / right at the lit side's, the more of the two kept: the lit side's band by the same rules as the
 +      // far side's (its hair, its arms, the nape)
 +      const BU = this.bothU;
-+      const fu = { uFlatOn: flat ? 1 : 0, uFlatB: flatB || 1 };
++      const fu = { uFlatOn: flat ? 1 : 0, uFlatB: flatB || 1, ...(share ? { "uOn[0]": { v1: new Float32Array(8).fill(1) } } : {}) };
 +      // (edgeRows) each pixel's own row first (uEPass 3, ERows at the edge shade's size), then the edge shade reading
 +      // the rows above and below from it
 +      const rowsT = this.edgeRows && rows ? this._rowsTarget(eT.width, eT.height) : null;
 +      const ru = rowsT ? { uRowOn: 1, uRowSize: [rowsT.width, rowsT.height] } : {};
 +      const side = (u) => {
-+        if (rowsT) this._pass(whole ? this._partsWhole() : this.progs.partsRows, rowsT, { ...pu, ...u, uEPass: 3, uWhy: 0, uFlatOn: 0 }, [...pt, ["uESm", V.info], ["uERaw", V.info]], null);
-+        this._pass(whole || !rowsT ? this._partsWhole() : this.progs.partsRays, eT, { ...pu, ...u, uEPass: 1, uWhy: 0, ...fu, ...ru }, [...ptR(rowsT), ["uESm", V.info], ["uERaw", V.info]],
++        if (rowsT) this._pass(whole ? this._partsWhole() : this.progs.partsRows, rowsT, { ...pu, ...this.armU, ...u, uEPass: 3, uWhy: 0, ...fu, uFlatOn: 0 }, [...pt, ["uESm", V.info], ["uERaw", V.info]], null);
++        this._pass(whole || !rowsT ? this._partsWhole() : this.progs.partsRays, eT, { ...pu, ...this.napeU, ...this.armU, ...u, uEPass: 1, uWhy: 0, ...fu, ...ru }, [...ptR(rowsT), ["uESm", V.info], ["uERaw", V.info]],
 +                   u.uBothPass > 1.5 ? "max" : null);
 +      };
 +      side({ ...(BU ? BU.a : {}), uBothPass: 1 });
 +      if (BU && BU.lit) side({ uDir: [this._sideLit() ? c.dir[0] : -c.dir[0], c.dir[1]], ...BU.b, uBothPass: 2 });   // (sideBoth: none lit, no pass)
 +      eSm = this._eSmooth(eT, V.info, EDGE_SMOOTH * bw * (half ? 0.5 : 1));   // (its px: the target's)
 +    }
++    this._once = share ? { V, field, eSm } : null;
 +    // (the lab, why) the figures drawn over in grey and the rules' colours, nothing else on them
 +    // ("data": the shade as data on a target of its own, WhyData; the figures left unlit)
 +    const why = !!(this.why && eSm), data = why && this.why === "data";
@@ -5615,7 +6410,7 @@ index a9d9436..477a52c 100644
    nameOf(ch) { return this.meta.get(ch).name; }
    label(ch) { const m = this.meta.get(ch); return m.index ? `${m.name}-${m.index}` : m.name; }
 diff --git a/src/story/player.js b/src/story/player.js
-index a67a60d..f342cdb 100644
+index a67a60d..654356d 100644
 --- a/src/story/player.js
 +++ b/src/story/player.js
 @@ -3,7 +3,8 @@ import { fetchStoryManifest, loadStoryStore } from "./assets.js";
@@ -5665,7 +6460,7 @@ index a67a60d..f342cdb 100644
        lang: this._lang || undefined, quality: this._quality, seed: o.seed, auto: this._auto, speed: this._speed, line,
        row: row === null ? undefined : row,
        voice: o.voice, sound: this._audioContext ? undefined : false, audioContext: this._audioContext || null, autoplay,
-+      lipSyncLead: o.lipSyncLead, frameRate: frameRateOf(o.frameRate), lighting: this._lighting || o.lighting || null,
++      lipSyncLead: o.lipSyncLead, frameRate: frameRateOf(o.frameRate), coreWorkers: o.coreWorkers || 0, lighting: this._lighting || o.lighting || null,
 +      audioCache: o.keepDecoded && this._audioContext ? this._keptAudio() : null,
        width: w, height: h, filmGrain: parseFilmGrain(o.filmGrain),
        onCommand: (c) => this._emit("command", { index: c.i, cmd: c.cmd }),
@@ -5738,7 +6533,7 @@ index a67a60d..f342cdb 100644
      this._running = true;
      this._idle = false;
 diff --git a/src/story/renderer.js b/src/story/renderer.js
-index 01ca951..1f7d66d 100644
+index 01ca951..064697b 100644
 --- a/src/story/renderer.js
 +++ b/src/story/renderer.js
 @@ -1,8 +1,9 @@
@@ -5752,7 +6547,29 @@ index 01ca951..1f7d66d 100644
  
  // the engine's per-object values that do not change: the ambient probe of a Flat white environment (SH(N) = 1)
  const SH_A = Object.freeze([0, 0, 0, 1]), SH_ZERO = Object.freeze([0, 0, 0, 0]);
-@@ -35,6 +36,7 @@ export class StoryRenderer {
+@@ -21,6 +22,21 @@ const localToWorld = Transform.prototype.localToWorld;
+ // `scene`: the session's scene objects {camera, field, background, volume, fieldRenderer, stageData, postTextures,
+ // session}; `lib`: the ShaderLib of the story's shaders (stage, post-processing); `assets`: the story's AssetStore.
+ // Each character draws with its model's own shaders (addCharacter).
++// local fork: the box x0..x1, y0..y1 of a flat part (z 0) placed by M, seen by the view-projection V (both by columns):
++// [x0, y0, x1, y1] in clip units; null where a corner is at or behind the camera
++export const clipBox = (V, M, x0, y0, x1, y1) => {
++  let a = Infinity, b = Infinity, c = -Infinity, d = -Infinity;
++  for (let k = 0; k < 4; k++) {
++    const x = k & 1 ? x1 : x0, y = k & 2 ? y1 : y0;
++    const wx = M[0] * x + M[4] * y + M[12], wy = M[1] * x + M[5] * y + M[13], wz = M[2] * x + M[6] * y + M[14];
++    const w = V[3] * wx + V[7] * wy + V[11] * wz + V[15];
++    if (!(w > 1e-3)) return null;
++    const u = (V[0] * wx + V[4] * wy + V[8] * wz + V[12]) / w, v = (V[1] * wx + V[5] * wy + V[9] * wz + V[13]) / w;
++    a = Math.min(a, u); b = Math.min(b, v); c = Math.max(c, u); d = Math.max(d, v);
++  }
++  return [a, b, c, d];
++};
++
+ export class StoryRenderer {
+   constructor(gl, lib, scene, quality, loop, { assets, objects } = {}) {
+     this.gl = gl; this.lib = lib; this.scene = scene; this.quality = quality; this.loop = loop; this.assets = assets;
+@@ -35,6 +51,7 @@ export class StoryRenderer {
      this.frameIndex = 0;
      this.filmGrain = 0;                     // the host's multiplier of FilmGrain.intensity (0: no film grain)
      this.grainScale = 1;                    // the game's screen pixels per canvas pixel (render)
@@ -5760,7 +6577,7 @@ index 01ca951..1f7d66d 100644
    }
  
    // the film grain options of a camera's uber pass: the grain tiles one texel per pixel of the game's screen, which
-@@ -52,15 +54,8 @@ export class StoryRenderer {
+@@ -52,15 +69,8 @@ export class StoryRenderer {
      };
      // stage background sprites
      this.sprites = new Map();
@@ -5778,7 +6595,7 @@ index 01ca951..1f7d66d 100644
      // background plane mesh (built-in "Plane")
      const m = this.objects.mesh(this.scene.background.planeMesh);
      if (m.submeshes.length !== 1) throw new Error("plane mesh submeshes");
-@@ -73,6 +68,20 @@ export class StoryRenderer {
+@@ -73,6 +83,20 @@ export class StoryRenderer {
      for (const c of this.characters) { c.gl.white = this.tex.white; await c.gl.loadTextures(); c.gl.prepare(); }
    }
  
@@ -5799,7 +6616,7 @@ index 01ca951..1f7d66d 100644
    static bounds(verts) {
      const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
      for (const v of verts) for (let k = 0; k < 3; k++) { lo[k] = Math.min(lo[k], v[k] ?? 0); hi[k] = Math.max(hi[k], v[k] ?? 0); }
-@@ -92,9 +101,20 @@ export class StoryRenderer {
+@@ -92,9 +116,20 @@ export class StoryRenderer {
    addCharacter(ch, { lib, model }) {
      const g = new Live2DDrawing(this.gl, lib, ch, { model, white: this.tex ? this.tex.white : null, assets: this.assets });
      this.characters.push({ ch, gl: g });
@@ -5820,7 +6637,7 @@ index 01ca951..1f7d66d 100644
    // source(frame) -> [{sortingOrder, dist, layer, draw(frame)}]: renderers of the feature modules (particle effects),
    // routed by their GameObject layer: the main camera draws layers 6..12 (the direct list); the offscreen composite
    // draws 12 (AdvBack) with the background, 6..10 (Camera1..5) inside the character group whose entries have that
-@@ -167,7 +187,7 @@ export class StoryRenderer {
+@@ -167,7 +202,7 @@ export class StoryRenderer {
      return Object.values(Object.getOwnPropertyDescriptors(this.rt || {})).filter((d) => "value" in d).map((d) => d.value);
    }
  
@@ -5829,10 +6646,44 @@ index 01ca951..1f7d66d 100644
  
    // ---------------------------------------------------------------- globals
    // the main camera's per-camera values (ScriptableRenderer.SetPerCameraShaderVariables,
-@@ -322,6 +342,18 @@ export class StoryRenderer {
+@@ -316,12 +351,51 @@ export class StoryRenderer {
+   // `prev`: the item drawn just before (Live2DDrawing leaves out the state its previous draw set). A draw's perObject
+   // without a layer takes the item's.
+   _drawList(items, frame) {
+-    Live2DDrawing.drawItems(StoryRenderer.sortItems(items), (it, prev) => {
++    // local fork (setLighting cull): a character's part wholly out of the picture left out (its draw covers no pixel)
++    const sorted = StoryRenderer.sortItems(items);
++    const list = this.lighting && this.lighting.cull ? sorted.filter((it) => {
++      const b = it.renderer && it.drawing ? this._clipBox(it) : null;
++      return !b || (b[2] >= -1.01 && b[0] <= 1.01 && b[3] >= -1.01 && b[1] <= 1.01);
++    }) : sorted;
++    Live2DDrawing.drawItems(list, (it, prev) => {
+       const layer = it.layer ?? 12;
+       return { ...frame, layer, perObject: (t, l) => frame.perObject(t, l ?? layer), prev };
      });
    }
  
++  // local fork: a character's part on the screen now, [x0, y0, x1, y1] in clip units (the screen -1 .. 1), from its
++  // vertices' box; null where that cannot be told (a corner at or behind the camera). Once a frame for each part
++  _clipBox(it) {
++    if (!this._worlds) return null;                     // (not within a frame)
++    const C = this._clips || (this._clips = new Map()), r = it.renderer;
++    let b = C.get(r);
++    if (b !== undefined) return b;
++    const P = it.drawing.positions, s = it.drawing.slots[r.index], end = (s.base + r.uvs.length / 2) * 2;
++    let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
++    for (let i = s.base * 2; i < end; i += 2) {
++      const x = P[i], y = P[i + 1];
++      if (x < x0) x0 = x;
++      if (x > x1) x1 = x;
++      if (y < y0) y0 = y;
++      if (y > y1) y1 = y;
++    }
++    b = x1 >= x0 && y1 >= y0 ? clipBox(this.vp, this._world(it.transform), x0, y0, x1, y1) : null;
++    C.set(r, b);
++    return b;
++  }
++
 +  // local fork: `items` drawn in order, the scene lighting (`light`, when the frame is lit) right after the last of
 +  // `chars`: what is drawn over the characters (a still, a phone, a fade) is not lit through
 +  _drawLit(items, chars, frame, light) {
@@ -5848,7 +6699,7 @@ index 01ca951..1f7d66d 100644
    _bindMesh(prog, bufs) {
      const gl = this.gl;
      gl.bindVertexArray(this.vao);
-@@ -413,7 +445,10 @@ export class StoryRenderer {
+@@ -413,7 +487,10 @@ export class StoryRenderer {
      groups.forEach((g, k) => {
        const members = new Set(g.entries.map((e) => e.target));
        R.temp.bind(); gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
@@ -5860,15 +6711,21 @@ index 01ca951..1f7d66d 100644
        if (g.blur > 0) this._blur(R.temp, null, g.blurSize);
        this._composite(R.temp, R.main, "Adv/AlphaBlendPremultiplied", g.alpha, g.brightness);
      });
-@@ -444,6 +479,7 @@ export class StoryRenderer {
+@@ -444,10 +521,11 @@ export class StoryRenderer {
    render(vp, ui) {
      const w = vp.w, h = vp.h;
      this.viewport = vp;
 +    UnityProgram.epoch++;                   // local fork: a new frame for the planned lookup (glsl.js UnityProgram.planned)
      this.grainScale = this.quality.screenScale(w);
      this._resize(w, h);
-     this._worlds = new Map();
-@@ -458,6 +494,9 @@ export class StoryRenderer {
+-    this._worlds = new Map();
+-    try { this._render(vp, ui); } finally { this._worlds = null; }
++    this._worlds = new Map(); this._clips = null;
++    try { this._render(vp, ui); } finally { this._worlds = null; this._clips = null; }
+   }
+ 
+   _render(vp, ui) {
+@@ -458,6 +536,9 @@ export class StoryRenderer {
      // light's culling mask against that layer. _drawList gives each item its own layer, effect draws pass theirs.
      const frame = { globals, perObject: (t, layer) => this._perObject(t, layer) };
      const fr = this.scene.fieldRenderer;
@@ -5878,7 +6735,7 @@ index 01ca951..1f7d66d 100644
      // main camera
      this.rt.color.bind();
      gl.disable(gl.SCISSOR_TEST); gl.colorMask(true, true, true, true);
-@@ -466,9 +505,11 @@ export class StoryRenderer {
+@@ -466,9 +547,11 @@ export class StoryRenderer {
      if (fr.needsOffscreen()) this._offscreen(frame);
      else {
        this.rt.color.bind();
@@ -5893,7 +6750,7 @@ index 01ca951..1f7d66d 100644
      this.post.buildLut(stack);
      const cam = this.scene.camera;
 diff --git a/src/story/session.js b/src/story/session.js
-index d923091..73e42cb 100644
+index d923091..4f2467e 100644
 --- a/src/story/session.js
 +++ b/src/story/session.js
 @@ -1,4 +1,5 @@
@@ -5903,8 +6760,11 @@ index d923091..73e42cb 100644
  import { Audio } from "../engine/audio.js";
  import { ObjectResources } from "../engine/objects.js";
  import { trackGL } from "../engine/gltrack.js";
-@@ -8,7 +9,7 @@ import { Live2DCharacter } from "../live2d/character.js";
+@@ -6,9 +7,10 @@ import { PlayerLoop } from "../engine/loop.js";
+ import { UnityRandom } from "../engine/random.js";
+ import { Live2DCharacter } from "../live2d/character.js";
  import { cubismCore } from "../live2d/cubism.js";
++import { CoreShare } from "../live2d/core-share.js";
  import { motionSyncCore } from "../live2d/motionsync.js";
  import { AdvQuality } from "./field.js";
 -import { ADV_PLAYBACK_MODE, STORY_FRAME_RATE, StoryCommandError, checkStoryUI, createStoryContext } from "./interfaces.js";
@@ -5912,7 +6772,7 @@ index d923091..73e42cb 100644
  import { storyModels } from "./models.js";
  import { StoryCharacters, StoryPlayerCore } from "./player-core.js";
  import { STORY_LANGUAGES, advViewport, storyLines, storyStart } from "./params.js";
-@@ -18,6 +19,7 @@ import { SilentAudio } from "./silent-audio.js";
+@@ -18,6 +20,7 @@ import { SilentAudio } from "./silent-audio.js";
  import { SimpleStorySession } from "./simple/session.js";
  import { StoryData } from "./data.js";
  import { StoryScene } from "./scene.js";
@@ -5920,16 +6780,17 @@ index d923091..73e42cb 100644
  import { disposeStoryFeatures, installStoryFeatures, setStoryFeaturesSpeed } from "./features/index.js";
  import { StoryUI } from "./ui.js";
  import { resumeCurrentVideoIfNeeded, seekStoryVideo, storyVideo, storyVideoPosition,
-@@ -79,6 +81,8 @@ export class StorySession {
+@@ -79,6 +82,9 @@ export class StorySession {
    //   voice        false: no voices (AdvPlaybackSession.WithVoice); default true
    //   sound        false: no Web Audio (SilentAudio keeps the timing); default: Web Audio when available
    //   audioContext an AudioContext to play into (default: an own one at 48 kHz, closed on dispose)
 +  //   lipSyncLead  ms the lip-sync analysis reads ahead of the voice's output (Audio.pcmSource; default 0)
 +  //   frameRate    local fork: game frames per second, 30 (default, the game's) or 60
++  //   coreWorkers  local fork: the Cubism Core's updates in this many workers (live2d/core-share.js; default 0: none)
    //   title        false: the episode title is not shown
    //   autoplay     start playing as soon as the story is loaded (in the frame the loading ends)
    //   ui           (gl, loop, parts) -> StoryUI, instead of the story UI (ui.js)
-@@ -137,10 +141,11 @@ export class StorySession {
+@@ -137,10 +143,11 @@ export class StorySession {
      await cubismCore();
      const motionSync = await motionSyncCore().catch(() => null);        // without it lip sync is reported missing
      if (gl) { bindAssets(gl, store); this._gl = trackGL(gl); }
@@ -5942,7 +6803,7 @@ index d923091..73e42cb 100644
  
      const objects = this.objects = new ObjectResources(store, { ...data.resourceOptions(), gl });
      const sc = this.scene = new StoryScene(data, objects, loop, quality);
-@@ -184,7 +189,8 @@ export class StorySession {
+@@ -184,7 +191,8 @@ export class StorySession {
      const hasSounds = data.hasSounds;
      const webAudio = hasSounds && opts.sound !== false && typeof globalThis.AudioContext === "function";
      audio = this.audio = opts.audio ? opts.audio(resolve, loop, { assets: store })
@@ -5952,15 +6813,24 @@ index d923091..73e42cb 100644
          : new SilentAudio(resolve, loop, { assets: store, sounds: hasSounds });
      await audio.preload(Object.keys(episode.sounds).map(Number));
  
-@@ -194,6 +200,7 @@ export class StorySession {
+@@ -194,12 +202,16 @@ export class StorySession {
      const storyLib = objects.lib;
      const renderer = this.renderer = gl ? new StoryRenderer(gl, storyLib, sc, quality, loop, { assets: store, objects }) : null;
      if (renderer) renderer.filmGrain = opts.filmGrain ?? 0;
 +    if (renderer && opts.lighting) renderer.lighting.configure(opts.lighting);   // local fork: before the characters (rigAhead)
++    const shared = CoreShare.count(opts.coreWorkers);
++    this.share = shared ? new CoreShare(shared) : null;              // local fork
      const modelOf = storyModels(gl, data);
      for (const c of episode.commands) {
        if (c.cmd !== "Character" || c.IgnoreData) continue;
-@@ -246,7 +253,7 @@ export class StorySession {
+       if (characters.has(c.TargetName, c.TargetAssetIndex || 0)) continue;
+       const { model, lib } = modelOf(`Character/Live2D/${c.TargetAssetName}`);
+       const ch = new Live2DCharacter(store, model, loop, { random, motionSync });
++      if (this.share) this._shareCore(ch, model);
+       ch.setParent(sc.field.poolRoot);
+       sc.field.characterRoots.add(ch.root);
+       characters.add(c.TargetName, c.TargetAssetIndex || 0, ch);
+@@ -246,11 +258,12 @@ export class StorySession {
      })().then(() => { done = true; }, (e) => { error = e; done = true; });
      this._draw = false;
      for (let n = 0; !done; n++) {
@@ -5969,7 +6839,28 @@ index d923091..73e42cb 100644
        await loop.step();
      }
      await loaded;
-@@ -332,7 +339,7 @@ export class StorySession {
+     this._draw = true;
++    if (this.share) this.share.hold = false;                         // local fork
+     if (error) throw error;
+   }
+ 
+@@ -305,6 +318,7 @@ export class StorySession {
+     const v = this.ctx && storyVideo(this.ctx), audio = this.audio;
+     if (audio && audio.setFastForward) audio.setFastForward(true);
+     if (v) v.setHeld(true);
++    if (this.share) this.share.hold = true;                  // local fork: each step needs the one before at once
+     let n = 0, t0 = performance.now();
+     try {
+       while (!this.disposed && !this.ended && !done()) {
+@@ -313,6 +327,7 @@ export class StorySession {
+         if (performance.now() - t0 >= budgetMs) { await pause(); t0 = performance.now(); }
+       }
+     } finally {
++      if (this.share) this.share.hold = false;
+       if (!this.disposed) {
+         if (audio && audio.setFastForward) audio.setFastForward(false);
+         const cur = v && v.current;
+@@ -332,7 +347,7 @@ export class StorySession {
    async fastForwardClip(target, { row = this.opts.row, ...opts } = {}) {
      const v = this.ctx && storyVideo(this.ctx);
      if (!v || row == null) return { time: null, back: false };
@@ -5978,7 +6869,28 @@ index d923091..73e42cb 100644
      let clip = null, back = false;
      this.play();
      await this.fastForward(() => {
-@@ -405,6 +412,138 @@ export class StorySession {
+@@ -360,13 +375,19 @@ export class StorySession {
+   seekVideo(sec) { return this.ctx ? seekStoryVideo(this.ctx, sec) : Promise.resolve(false); }
+ 
+   // ------------------------------------------------------------------------------------------------ frames
++  // local fork (coreWorkers): a character's Core updates in the workers
++  _shareCore(ch, model) {
++    this.share.add(ch, `${ch.name} ${JSON.stringify(model.moc)}`, () => this.assets.objectBytes(model.moc, "blob:_bytes").buffer);
++  }
++
+   // One frame of game time (1/30 s), drawn unless draw is false. No step may start while one runs.
+   async step({ draw = true } = {}) {
+     if (this.disposed) throw new Error("StorySession: disposed");
+     if (this._stepping) throw new Error("StorySession: a step is in progress");
+     if (this.error) throw this.error;
+     this._draw = draw;
+-    this._stepping = this.loop.step();
++    // local fork (coreWorkers): the models' updates of the step before, worked out in the workers, taken first
++    this._stepping = this.share && this.share.pending ? this.share.settle().then(() => this.loop.step()) : this.loop.step();
+     try { await this._stepping; } finally { this._stepping = null; this._draw = true; }
+     if (this.error) throw this.error;
+   }
+@@ -405,6 +426,139 @@ export class StorySession {
      this.ui.renderLetterBox({ gl, screenWidth: w, screenHeight: h, viewport: vp });
    }
  
@@ -6073,6 +6985,7 @@ index d923091..73e42cb 100644
 +    this.data.parts.models[key] = path;
 +    const { model, lib } = storyModels(this.gl, this.data)(key);
 +    const sc = this.scene, ch = new Live2DCharacter(this.assets, model, this.loop, this._chOpts);
++    if (this.share) this._shareCore(ch, model);
 +    ch.setParent(sc.field.poolRoot);
 +    sc.field.characterRoots.add(ch.root);
 +    this.characters.add(name, 0, ch);
@@ -6117,7 +7030,7 @@ index d923091..73e42cb 100644
    // Releases the session: stops the playback, waits for a step in progress, deletes the GL objects it created and
    // releases the Cubism models. The context and its canvas stay the caller's.
    async dispose() {
-@@ -424,6 +563,7 @@ export class StorySession {
+@@ -424,6 +578,7 @@ export class StorySession {
        } catch (_) { /* partly installed */ }
      }
      if (this.characters) for (const ch of this.characters.values()) ch.release();
@@ -6148,6 +7061,127 @@ index f498412..16eee39 100644
      }
      const mask = compOf(rec, "Mask");
      if (mask && mask.m_Enabled) this.mask = { showGraphic: !!mask.m_ShowMaskGraphic };
+diff --git a/tests/unit/core-share.test.mjs b/tests/unit/core-share.test.mjs
+new file mode 100644
+index 0000000..6144c81
+--- /dev/null
++++ b/tests/unit/core-share.test.mjs
+@@ -0,0 +1,115 @@
++// The Cubism Core's updates in workers (live2d/core-share.js): the same as one Core on the page, whatever is asked when.
++import test from "node:test";
++import assert from "node:assert/strict";
++import { Live2DCharacter } from "../../src/live2d/character.js";
++
++// a Core of 3 drawables, its flags against its own last update as the real one's
++class FakeModel {
++  constructor() {
++    this.parameters = { values: new Float32Array(2) };
++    this.parts = { opacities: new Float32Array(1) };
++    const M = this;
++    this.drawables = { count: 3, dynamicFlags: new Uint8Array(3), opacities: new Float32Array(3), renderOrders: new Int32Array(3),
++      screenColors: new Float32Array(12), vertexPositions: [0, 1, 2].map(() => new Float32Array(4)), resetDynamicFlags() { M.drawables.dynamicFlags.fill(1); } };
++    this.was = null;
++  }
++  update() {
++    const [a, b] = this.parameters.values, o = this.parts.opacities[0], d = this.drawables, w = this.was || [NaN, NaN, NaN];
++    d.dynamicFlags[0] = 1 | (a !== w[0] ? 32 : 0);
++    d.dynamicFlags[1] = 1 | (b !== w[1] ? 32 | 64 : 0) | (o !== w[2] ? 4 : 0);
++    d.dynamicFlags[2] = 1 | (a + b !== w[0] + w[1] ? 16 | 32 : 0);
++    d.vertexPositions[0].fill(a); d.vertexPositions[1].fill(b); d.vertexPositions[2].fill(a * b);
++    d.opacities.fill(o); d.renderOrders.set([0, 1, a > b ? 2 : 3]); d.screenColors.fill(b);
++    this.was = [a, b, o];
++  }
++  resetDynamicFlags() { this.drawables.resetDynamicFlags(); }
++  release() {}
++}
++
++let broken = false, slow = 0;
++const workers = [];
++class FakeWorker {
++  constructor(url) {
++    this.url = url; workers.push(this);
++    // (the arrays made again are the model's own: kept as they are)
++    const keep = { Version: { csmGetVersion: () => 1 }, Moc: { fromArrayBuffer: () => ({ _release() {} }) }, Model: { fromMoc: () => { const m = new FakeModel(), p = m.parameters, t = m.parts, d = m.drawables;
++      Object.defineProperties(m, { parameters: { get: () => p, set() {} }, parts: { get: () => t, set() {} }, drawables: { get: () => d, set() {} } }); return m; } } };
++    for (const k of ["Parameters", "Parts", "Drawables"]) keep[k] = function () {};
++    const scope = { importScripts() {}, Live2DCubismCore: keep, postMessage: (m) => setTimeout(() => { if (!this.dead) this.onmessage({ data: m }); }, slow) };
++    const src = FakeWorker.sources.get(url);
++    this.handle = new Function("importScripts", "Live2DCubismCore", "postMessage", `let onmessage; ${src}; return onmessage;`)(scope.importScripts, scope.Live2DCubismCore, scope.postMessage);
++  }
++  postMessage(m) {
++    this.sent = (this.sent || 0) + (m.run ? m.run.length : 0);
++    if (broken && m.run) { setTimeout(() => this.onerror({ preventDefault() {}, message: "broken" }), 0); return; }
++    const c = structuredClone(m);
++    setTimeout(() => this.handle({ data: c }), 0);
++  }
++  terminate() { this.dead = true; }
++}
++FakeWorker.sources = new Map();
++
++const setup = async () => {
++  globalThis.Worker = FakeWorker;
++  globalThis.document = { scripts: [{ src: "http://x/live2dcubismcore.min.js" }] };
++  const real = globalThis.Blob;
++  globalThis.Blob = class extends real { constructor(p, o) { super(p, o); FakeWorker.sources.set(`blob:${FakeWorker.sources.size}`, p.join("")); } };
++  URL.createObjectURL = () => `blob:${FakeWorker.sources.size - 1}`;
++  return import("../../src/live2d/core-share.js");
++};
++
++const character = () => {
++  const ch = Object.create(Live2DCharacter.prototype);
++  Object.assign(ch, { core: new FakeModel(), params: { value: new Float32Array(2) }, parts: new Float32Array(1), share: null, log: [],
++    model: { ignore: false, wasJustEnabled: false, lastTick: -1, didExecute: false, dyn: null }, loop: { frameCount: 0 }, store: { restore() {} } });
++  ch._onDynamicDrawableData = (dyn) => ch.log.push(JSON.stringify([[...dyn.flags], [...dyn.opacity], [...dyn.renderOrder], dyn.pos.map((p) => [...p]), dyn.screen, [...ch.params.value]]));
++  return ch;
++};
++
++// the same steps on a character of the page's Core alone and on one whose updates go to a worker
++const play = async (CoreShare, steps, script = {}) => {
++  const a = character(), b = character(), share = new CoreShare(1);
++  share.add(b, "m", () => new ArrayBuffer(8));
++  for (let n = 1; n <= steps; n++) {
++    if (share.pending) await share.settle();
++    if (script[n] === "hold") share.hold = true;
++    if (script[n] === "go") share.hold = false;
++    for (const ch of [a, b]) {
++      ch.loop.frameCount = n;
++      ch._modelOnUpdate();
++      ch.params.value.set([Math.fround(Math.sin(n >> 1)), n % 5 ? 0.5 : n]); ch.parts[0] = n % 7 ? 1 : 0.5;
++      ch.modelUpdate();
++      if (script[n] === "force") { ch.params.value[0] = 9; ch.forceModelUpdate(); ch._modelOnUpdate(); }
++      if (script[n] === "read") ch._modelOnUpdate();
++    }
++    await new Promise((r) => setTimeout(r, 1));             // (the model loaded there meanwhile)
++  }
++  if (share.pending) await share.settle();
++  for (const ch of [a, b]) ch._modelOnUpdate();
++  assert.equal(a.log.length, b.log.length);
++  a.log.forEach((x, i) => assert.equal(b.log[i], x, `read ${i}`));
++  share.remove(b);
++  return share;
++};
++
++test("the updates of a worker are those of one Core, through every change of place", async () => {
++  Object.defineProperty(globalThis, "navigator", { value: { hardwareConcurrency: 8 }, configurable: true });
++  const { CoreShare } = await setup();
++  assert.equal(CoreShare.count(0), 0);
++  assert.equal(CoreShare.count(2), 2);
++  await play(CoreShare, 40, { 3: "go", 9: "force", 10: "force", 14: "hold", 19: "go", 25: "read", 31: "force" });
++  assert.ok(workers[0].sent > 20, "asked of the worker");
++  assert.equal(CoreShare.state().models, 1);                // kept for the next session
++  await play(CoreShare, 12, { 2: "go" });
++  assert.equal(CoreShare.state().models, 1);
++});
++
++test("a worker that fails: its update made on the page, and all from then on", async () => {
++  const { CoreShare } = await setup();
++  const warn = console.warn;
++  console.warn = () => {};
++  broken = true;
++  try { await play(CoreShare, 20, { 4: "go" }); } finally { console.warn = warn; broken = false; }
++  assert.equal(CoreShare.state().failed, true);
++  assert.equal(CoreShare.count(2), 0);
++});
 diff --git a/tests/unit/engine-glsl.test.mjs b/tests/unit/engine-glsl.test.mjs
 index ec9b1a5..deabb24 100644
 --- a/tests/unit/engine-glsl.test.mjs
@@ -6313,14 +7347,15 @@ index 0000000..0357c32
 +});
 diff --git a/tests/unit/lighting.test.mjs b/tests/unit/lighting.test.mjs
 new file mode 100644
-index 0000000..e175c26
+index 0000000..bb60a3f
 --- /dev/null
 +++ b/tests/unit/lighting.test.mjs
-@@ -0,0 +1,98 @@
+@@ -0,0 +1,146 @@
 +// local fork: the scene lighting: the background read, the light of a stage from the rules
 +import test from "node:test";
 +import assert from "node:assert/strict";
-+import { analyzeBackground, resolveStage, DEFAULT_PRESET } from "../../src/story/lighting.js";
++import { PartsView } from "../../src/story/lighting-parts.js";
++import { analyzeBackground, resolveStage, DEFAULT_PRESET, StoryLighting, neckColumnOf } from "../../src/story/lighting.js";
 +
 +const image = (w, h, f) => {
 +  const px = new Uint8Array(w * h * 4);
@@ -6414,6 +7449,80 @@ index 0000000..e175c26
 +                         { ...READ, sides });
 +  assert.ok(s.env.l[2] > s.env.l[0] && s.env.r[0] > s.env.r[2]);
 +  assert.equal(s.glow, 0.3); assert.equal(s.glowT, 0.6); assert.equal(s.bounce, 0.5);
++});
++
++// local fork (2026-12-19): the way the edge shade is worked out is no amount: eased between two ways the whole
++// FS_PARTS was compiled in the story (Direct3D 11: the page frozen, the context lost)
++test("the edge shade's way is taken at once, not eased", () => {
++  const L = { cur: null, _last: 0 }, ease = (T) => { L._last = performance.now() - 100; StoryLighting.prototype._ease.call(L, T); };
++  const off = { dir: [0, 1], edgeShade: 0, edgeShadeSide: 0 }, on = { dir: [0, 1], edgeShade: 0.85, edgeShadeSide: 3 };
++  ease(off); ease(on);
++  assert.equal(L.cur.edgeShadeSide, 3);
++  assert.ok(L.cur.edgeShade > 0.001 && L.cur.edgeShade < 0.85);
++  ease(off);
++  assert.equal(L.cur.edgeShadeSide, 3);                     // fading out: the last way kept
++  L.cur.edgeShade = 0; ease(off);
++  assert.equal(L.cur.edgeShadeSide, 0);
++});
++
++// local fork (2026-12-19): the neck down to where it widens into the shoulders (the shade on the back hair by it)
++test("the neck's column ends where an open collar's neck widens, a closed collar's has none", () => {
++  const of = (w) => neckColumnOf(w.map((v) => -v / 2), w.map((v) => v / 2), (r) => -r);
++  const open = of([54, 73, 67, 62, 58, 55, 53, 51, 51, 57, 100, 107, 109, 109, 106, 103]);
++  assert.deepEqual(open.slice(0, 2), [-36.5, 36.5]);
++  assert.ok(open[2] < -9 && open[2] > -10);
++  assert.equal(of([28, 54, 49, 44, 42, 39, 37, 37, 39, 33]), null);
++  assert.equal(of([10, 20, 30, 40, 50, 60]), null);
++});
++
++// (2026-12-19) setLighting batch: a figure's parts in one draw, in their order; the index list made again only when changed
++test("a figure's parts drawn in one draw, its indices in the drawing order", () => {
++  const ups = [], draws = [];
++  const gl = new Proxy({ getParameter: () => 4096, createBuffer: () => ({}), createVertexArray: () => ({}), createTexture: () => ({}),
++    bufferData: (t, a) => { if (a instanceof Uint16Array) ups.push([...a]); }, drawElements: (m, n) => draws.push(n) },
++  { get: (o, k) => (k in o ? o[k] : /^[A-Z0-9_]+$/.test(k) ? k : () => {}) });
++  const R = [0, 1, 2].map((index) => ({ index, texture: index === 2 ? "b" : "a", indices: [0, 1, 2], uvs: new Float32Array(6) }));
++  const d = { ch: { renderers: R }, slots: R.map((r, i) => ({ base: i * 3, first: i * 3, count: 3 })), positions: new Float32Array(18), indexSize: 2,
++              buf: {}, maskRT: {}, textures: new Map([["a", {}], ["b", {}]]) };
++  const P = new PartsView(gl), m = { maps: [] };
++  P.models.set(d, m);
++  P._batchProg = () => ({ attribs: {}, samplers: [], at: { hlslcc_mtx4x4unity_MatrixVP: {}, lit_Row: {}, lit_View: {} } });
++  assert.deepEqual(P._batchOf(d, m).texOf, [0, 0, 1]);
++  const prog = P._batchProg(); P._batchProg = () => prog;
++  const T = P._batchTable(new Set([d])), o = { VP: [], view: [1, 1] };
++  P._batchDraw("info", [{ d, parts: [2, 0] }], T, 0, o);
++  P._batchDraw("info", [{ d, parts: [2, 0] }], T, 0, o);
++  P._batchDraw("info", [{ d, parts: [0, 2] }], T, 0, o);
++  assert.deepEqual(ups, [[6, 7, 8, 0, 1, 2], [0, 1, 2, 6, 7, 8]]);
++  assert.deepEqual(draws, [6, 6, 6]);
++  assert.equal(P._batchOf(d, { maps: [{}] }), null);        // baked normals: one by one
++});
+diff --git a/tests/unit/story-renderer.test.mjs b/tests/unit/story-renderer.test.mjs
+index 3a2e7f8..cbe564c 100644
+--- a/tests/unit/story-renderer.test.mjs
++++ b/tests/unit/story-renderer.test.mjs
+@@ -10,7 +10,7 @@ import { PlayerLoop } from "../../src/engine/loop.js";
+ import { Transform, mat4 } from "../../src/engine/math.js";
+ import { FxSpriteRenderer } from "../../src/live/fx-effects.js";
+ import { AdvCamera } from "../../src/story/field.js";
+-import { StoryRenderer } from "../../src/story/renderer.js";
++import { StoryRenderer, clipBox } from "../../src/story/renderer.js";
+ import { headlessGL } from "../../scripts/lib/headless.mjs";
+ 
+ const cameraNode = (extra = {}) => ({
+@@ -133,3 +133,13 @@ test("StoryRenderer: the per-object light count follows the layer of each drawn
+   r._drawList([item(6), item(0), item(12), item(13), item(12, 8)], frame);
+   assert.deepEqual(seen, [2, 0, 0, 0, 2]);
+ });
++
++// local fork (2026-12-19): a part's box on the screen (setLighting cull): off the screen told, a corner behind the camera not
++test("a flat part's box in clip units; none where a corner is behind the camera", () => {
++  const I = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
++  assert.deepEqual(clipBox(I, I, -0.5, -0.25, 0.5, 0.75), [-0.5, -0.25, 0.5, 0.75]);
++  const M = [...I]; M[12] = 3;                             // moved right, out of the screen
++  assert.deepEqual(clipBox(I, M, -0.5, -0.5, 0.5, 0.5), [2.5, -0.5, 3.5, 0.5]);
++  const V = [...I]; V[3] = 1; V[15] = 0;                   // w = x: half of the part behind
++  assert.equal(clipBox(V, I, -0.5, -0.5, 0.5, 0.5), null);
 +});
 diff --git a/tests/unit/ugui-filled-image.test.mjs b/tests/unit/ugui-filled-image.test.mjs
 new file mode 100644

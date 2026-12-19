@@ -1,3 +1,17 @@
+diff --git a/docs/story.md b/docs/story.md
+index a39ccec..59eb270 100644
+--- a/docs/story.md
++++ b/docs/story.md
+@@ -220,7 +220,8 @@ The stage (background sprite and plane, lights, focus points, volume profiles, p
+ field, the camera, the field renderer's offscreen composite (per-slot alpha, brightness, blur, the Stage capture
+ crossfade; the renderers of other objects routed by their layer as the game's render pass does), the background blur,
+ the URP post chain (LUT, bloom, uber with film grain), the curved lens and FXAA. The film grain (the `FilmGrain` of
+-the ADV warm-up volume) is drawn when the host asks for it (`film-grain`); it tiles one texel per pixel of the screen
++the ADV warm-up volume) is drawn when the host asks for it (`film-grain`), the grain a PostEffect row brings (the glitch
++profiles) always; it tiles one texel per pixel of the screen
+ the game renders at: the canvas width capped at the quality's resolution (1920 pixels at Best and High, 1440 at
+ Middle), so a canvas wider than that gets a proportionally larger grain. The talk windows the TalkWindow rows switch
+ between: the default window and the centered one (`UICenterTalkWindow`) with the dimmed backdrop and the UI blur of
 diff --git a/src/data/assets.js b/src/data/assets.js
 index 0a0a9c5..a08c7bb 100644
 --- a/src/data/assets.js
@@ -594,6 +608,63 @@ index 807a22a..25f4627 100644
    // GetDrawingDimensions + PreserveSpriteAspectRatio
    drawingDimensions(node, sprite, preserveAspect) {
      const pad = sprite.padding, size = { x: sprite.rect.width, y: sprite.rect.height };
+diff --git a/src/engine/uitext.js b/src/engine/uitext.js
+index 44d3e14..30f2754 100644
+--- a/src/engine/uitext.js
++++ b/src/engine/uitext.js
+@@ -795,14 +795,26 @@ export class TMPText {
+   // grows by the same amount (the line spacing adjustment after each character; at the line end the move alone). Word
+   // wrap states follow _pass, except that the '-' after whitespace test reads the previous character's line from the
+   // last mesh layout (m_textInfo, this.chars of the last generate(); 0 without one). Then the positive margins are added
+-  // and each size is rounded (_roundPreferred). `mMarginWidth` = m_marginWidth (the <pos=%> base). Autosize only
+-  // reaches its first pass here: a shrink it would need raises.
++  // and each size is rounded (_roundPreferred). `mMarginWidth` = m_marginWidth (the <pos=%> base). With autosize
++  // (GetPreferredHeight: the search bounds (min, max) from the maximum size, repeated until the point size is set) a
++  // line's first word that does not fit asks for a smaller size, and a pass that fits for a larger one while the search
++  // window is open, as in generate() (local fork: the shrink raised before).
+   _preferredValues(tokens, els, marginWidth, autoSize, wrapMode, mMarginWidth) {
+     if (!els.length) return { x: 0, y: 0 };
++    let fontSize = autoSize ? this.fontSizeMax : this.fontSize;
++    const as = autoSize ? { maxFontSize: this.fontSizeMax, minFontSize: this.fontSizeMin, iteration: 0 } : null;
++    for (;;) {
++      const r = this._preferredPass(tokens, els, marginWidth, as, wrapMode, mMarginWidth, fontSize);
++      if (typeof r !== "number") return r;
++      fontSize = r; as.iteration++;
++    }
++  }
++
++  // one pass at a size: the sizes, or the next size to try
++  _preferredPass(tokens, els, marginWidth, as, wrapMode, mMarginWidth, fontSize) {
+     if (wrapMode !== TMP_WRAP.Normal && wrapMode !== TMP_WRAP.NoWrap)
+       throw new UIError(`${this.node.path}: preferred values in wrapping mode ${wrapMode} not implemented`);
+     const total = els.length, fi = this.font.faceInfo;
+-    const fontSize = autoSize ? this.fontSizeMax : this.fontSize;
+     const baseScale = F(F(fontSize / fi.m_PointSize) * fi.m_Scale), emScale = F(fontSize * 0.01);
+     const lineGap = F(fi.m_LineHeight - F(fi.m_AscentLine - fi.m_DescentLine));
+     const widthOfTextArea = F(marginWidth + TMP_BOUNDS_EPSILON);
+@@ -853,8 +865,10 @@ export class TMPText {
+         const textWidth = F(Math.abs(L.xAdvance) + F(m.m_HorizontalAdvance * elementScale));
+         if (tmpIsBaseGlyph(u) && textWidth > widthOfTextArea && wrap && cc !== L.firstCharOfLine) {
+           i = restore(wordWrapState);
+-          if (autoSize && isFirstWordOfLine && this.fontSizeMin < fontSize)
+-            throw new UIError(`${this.node.path}: autosize in preferred values not implemented`);
++          if (as && isFirstWordOfLine) {
++            const smaller = this._overflowShrink(fontSize, as, 0, "wrap");
++            if (smaller !== null) return smaller;
++          }
+           const delta = F(L.maxLineAscender - L.startOfLineAscender);
+           if (L.lineOffset > 0 && Math.abs(delta) > 0.01) {
+             L.elementDescender = F(L.elementDescender - delta);
+@@ -948,6 +962,9 @@ export class TMPText {
+       }
+       L.cc++;
+     }
++    if (as && F(as.maxFontSize - as.minFontSize) > TMP_AUTOSIZE_DONE && fontSize < this.fontSizeMax &&
++        as.iteration < TMP_AUTOSIZE_MAX_ITERATIONS)
++      return this._grow(fontSize, as);
+     return { x: TMPText._roundPreferred(L.renderedWidth, this.margin.x, this.margin.z),
+              y: TMPText._roundPreferred(L.renderedHeight, this.margin.y, this.margin.w) };
+   }
 diff --git a/src/live/fx-ui.js b/src/live/fx-ui.js
 index 559f7f4..6d54d28 100644
 --- a/src/live/fx-ui.js
@@ -1362,6 +1433,96 @@ index 0ebef8d..2f66bc9 100644
    }
  
    // The texts the laid-out phone will show, each checked against the chat window texts that show it (the texts of every
+diff --git a/src/story/features/effect.js b/src/story/features/effect.js
+index 3f70c4a..68f0a83 100644
+--- a/src/story/features/effect.js
++++ b/src/story/features/effect.js
+@@ -559,4 +559,11 @@ export const createStageParticleGroups = (ctx, stageName, prefab, collection, ob
+ 
+ export const releaseStageParticleGroups = (ctx, groups) => storyEffects(ctx).removeStageEffects([...new Set(groups.flat())]);
+ 
+-export const loadEffectMaterials = async (ctx) => { const s = featureState(ctx); if (s.effects && ctx.gl) await s.effects.materials.load(); };
++// local fork: the sprites' textures too (an effect played soon after the start, as after a seek, had none for a moment)
++export const loadEffectMaterials = async (ctx) => {
++  const s = featureState(ctx);
++  if (!s.effects || !ctx.gl) return;
++  await s.effects.materials.load();
++  for (const e of [...s.effects.list, ...s.effects.stageEffects])
++    for (const r of e.renderers) if (r.kind === "sprite") await r.target.load().catch(() => {});
++};
+diff --git a/src/story/features/uiparticle.js b/src/story/features/uiparticle.js
+index f3d877c..23e9f9e 100644
+--- a/src/story/features/uiparticle.js
++++ b/src/story/features/uiparticle.js
+@@ -445,7 +445,9 @@ export class PrefabParticles {
+         const cfg = e.system.rendererConfig;
+         const bad = [...e.system.unsupported, ...(cfg ? FxParticleSystem._geometryUnsupported(cfg) : [])];
+         if (bad.length) throw new StoryCommandError(`${e.system.name}: not implemented: ${bad.join(", ")}`);
+-        if (e.material) {
++        // local fork: a system that gives off no particle of its own (its emission off: the parent the others hang
++        // from, as adv_frame_snow's EfSnow with URP's own particle material) draws nothing with its material
++        if (e.material && this._emits(e)) {
+           for (const [k, t] of Object.entries(e.material.textures || {}))
+             if (k !== MAIN_TEX && t && t.texture) throw new StoryCommandError(`${e.node.path}: particle material texture ${k} not implemented`);
+         }
+@@ -457,6 +459,12 @@ export class PrefabParticles {
+     host.addPrefab(this);
+   }
+ 
++  // whether a system can have particles of its own: its emission is on, or it is another's sub emitter (local fork; a
++  // clip that switches an emission on is refused when it is bound: FxParticleSystem.accessor)
++  _emits(e) {
++    return e.system.emission.enabled || this.entries.some((o) => o.system.subEmitters.some((s) => s.system === e.system));
++  }
++
+   entryAt(path) { return this.byPath.get(path) || null; }
+   entryOf(system) { return this.entries.find((e) => e.system === system) || null; }
+   uiParticleOf(node) { for (let n = node; n; n = n.parent) if (n.uiParticle) return n.uiParticle; return null; }
+@@ -466,6 +474,9 @@ export class PrefabParticles {
+   property(n, prop) {
+     const e = this.byPath.get(n.path);
+     if (!e || e.node !== n) return null;
++    // local fork: the bool property, written from its float curve as value > 0.5 (as the command effects' _bind)
++    if (prop === "ParticleSystem.looping")
++      return { get: () => (e.system.main.looping ? 1 : 0), set: (v) => { e.system.main.looping = v > 0.5; } };
+     const acc = e.system.accessor(prop.slice("ParticleSystem.".length));
+     if (!acc) throw new StoryCommandError(`${n.path}: animated property ${prop} not implemented`);
+     return acc;
+diff --git a/src/story/field.js b/src/story/field.js
+index eff35ad..a3354f5 100644
+--- a/src/story/field.js
++++ b/src/story/field.js
+@@ -292,6 +292,7 @@ export class AdvGlobalVolume {
+     this.registered = [this.warmup];
+     this.always = false;                    // main camera in the Fwk VolumeManager always-update set
+     this.stack = this.evaluateStack();
++    this.rowGrain = 0;                      // local fork: see _rowGrain
+   }
+ 
+   _volumes() { return this.registered.filter((v) => v.enabled !== false && v.profile && v.weight > 0); }
+@@ -340,8 +341,21 @@ export class AdvGlobalVolume {
+     this._setEnabled(this.all, !!p);
+   }
+ 
++  // local fork: the part of the stack's film grain that a PostEffect row brought (a child volume: the noise of
++  // adv_effect_posteffect_glitch..4), blended as the stack is; the rest is the warmup volume's, over every frame. The
++  // host's film grain option is for the rest alone (StoryRenderer.grainOptions)
++  _rowGrain() {
++    let part = 0;
++    for (const v of this._volumes()) {
++      const w = Math.min(1, Math.max(0, v.weight)), own = v !== this.warmup && v !== this.all;
++      for (const c of v.profile.components)
++        if (c.active && c.asset === "FilmGrain" && c.intensity?.m_OverrideState) part += ((own ? c.intensity.m_Value : 0) - part) * w;
++    }
++    return part;
++  }
++
+   // Fwk VolumeManager at PostLateUpdate
+-  postLateUpdate() { if (this.always) this.stack = this.evaluateStack(); }
++  postLateUpdate() { if (this.always) { this.stack = this.evaluateStack(); this.rowGrain = this._rowGrain(); } }
+ }
+ 
+ // AdvFieldRendererManager / AdvFieldRendererFeature state
 diff --git a/src/story/interfaces.js b/src/story/interfaces.js
 index 6d480cb..0ecea7e 100644
 --- a/src/story/interfaces.js
@@ -6725,7 +6886,7 @@ index a67a60d..654356d 100644
      this._running = true;
      this._idle = false;
 diff --git a/src/story/renderer.js b/src/story/renderer.js
-index 01ca951..064697b 100644
+index 01ca951..3b19640 100644
 --- a/src/story/renderer.js
 +++ b/src/story/renderer.js
 @@ -1,8 +1,9 @@
@@ -6761,7 +6922,7 @@ index 01ca951..064697b 100644
  export class StoryRenderer {
    constructor(gl, lib, scene, quality, loop, { assets, objects } = {}) {
      this.gl = gl; this.lib = lib; this.scene = scene; this.quality = quality; this.loop = loop; this.assets = assets;
-@@ -35,6 +51,7 @@ export class StoryRenderer {
+@@ -35,12 +51,19 @@ export class StoryRenderer {
      this.frameIndex = 0;
      this.filmGrain = 0;                     // the host's multiplier of FilmGrain.intensity (0: no film grain)
      this.grainScale = 1;                    // the game's screen pixels per canvas pixel (render)
@@ -6769,7 +6930,20 @@ index 01ca951..064697b 100644
    }
  
    // the film grain options of a camera's uber pass: the grain tiles one texel per pixel of the game's screen, which
-@@ -52,15 +69,8 @@ export class StoryRenderer {
+   // the quality's resolution caps (AdvQuality.screenScale); the ADV viewport is as wide as the screen
+   // (CreateAdvViewport never pillarboxes)
+-  grainOptions() { return { grain: this.grain, grainScale: this.grainScale, grainIntensity: this.filmGrain }; }
++  // local fork: the noise a PostEffect row brings (scene.volume.rowGrain) is a scene's effect, drawn whatever the
++  // option says: the option scales the rest
++  grainOptions() {
++    const V = this.scene.volume, all = V && V.stack ? V.stack.FilmGrain.intensity : 0, row = Math.min(all, (V && V.rowGrain) || 0);
++    const k = all > 0 ? (this.filmGrain * (all - row) + row) / all : this.filmGrain;
++    return { grain: this.grain, grainScale: this.grainScale, grainIntensity: k };
++  }
+ 
+   async load() {
+     const gl = this.gl;
+@@ -52,15 +75,8 @@ export class StoryRenderer {
      };
      // stage background sprites
      this.sprites = new Map();
@@ -6787,7 +6961,7 @@ index 01ca951..064697b 100644
      // background plane mesh (built-in "Plane")
      const m = this.objects.mesh(this.scene.background.planeMesh);
      if (m.submeshes.length !== 1) throw new Error("plane mesh submeshes");
-@@ -73,6 +83,20 @@ export class StoryRenderer {
+@@ -73,6 +89,20 @@ export class StoryRenderer {
      for (const c of this.characters) { c.gl.white = this.tex.white; await c.gl.loadTextures(); c.gl.prepare(); }
    }
  
@@ -6808,7 +6982,7 @@ index 01ca951..064697b 100644
    static bounds(verts) {
      const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
      for (const v of verts) for (let k = 0; k < 3; k++) { lo[k] = Math.min(lo[k], v[k] ?? 0); hi[k] = Math.max(hi[k], v[k] ?? 0); }
-@@ -92,9 +116,20 @@ export class StoryRenderer {
+@@ -92,9 +122,20 @@ export class StoryRenderer {
    addCharacter(ch, { lib, model }) {
      const g = new Live2DDrawing(this.gl, lib, ch, { model, white: this.tex ? this.tex.white : null, assets: this.assets });
      this.characters.push({ ch, gl: g });
@@ -6829,7 +7003,7 @@ index 01ca951..064697b 100644
    // source(frame) -> [{sortingOrder, dist, layer, draw(frame)}]: renderers of the feature modules (particle effects),
    // routed by their GameObject layer: the main camera draws layers 6..12 (the direct list); the offscreen composite
    // draws 12 (AdvBack) with the background, 6..10 (Camera1..5) inside the character group whose entries have that
-@@ -167,7 +202,7 @@ export class StoryRenderer {
+@@ -167,7 +208,7 @@ export class StoryRenderer {
      return Object.values(Object.getOwnPropertyDescriptors(this.rt || {})).filter((d) => "value" in d).map((d) => d.value);
    }
  
@@ -6838,7 +7012,7 @@ index 01ca951..064697b 100644
  
    // ---------------------------------------------------------------- globals
    // the main camera's per-camera values (ScriptableRenderer.SetPerCameraShaderVariables,
-@@ -316,12 +351,51 @@ export class StoryRenderer {
+@@ -316,12 +357,51 @@ export class StoryRenderer {
    // `prev`: the item drawn just before (Live2DDrawing leaves out the state its previous draw set). A draw's perObject
    // without a layer takes the item's.
    _drawList(items, frame) {
@@ -6891,7 +7065,7 @@ index 01ca951..064697b 100644
    _bindMesh(prog, bufs) {
      const gl = this.gl;
      gl.bindVertexArray(this.vao);
-@@ -413,7 +487,10 @@ export class StoryRenderer {
+@@ -413,7 +493,10 @@ export class StoryRenderer {
      groups.forEach((g, k) => {
        const members = new Set(g.entries.map((e) => e.target));
        R.temp.bind(); gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
@@ -6903,7 +7077,7 @@ index 01ca951..064697b 100644
        if (g.blur > 0) this._blur(R.temp, null, g.blurSize);
        this._composite(R.temp, R.main, "Adv/AlphaBlendPremultiplied", g.alpha, g.brightness);
      });
-@@ -444,10 +521,11 @@ export class StoryRenderer {
+@@ -444,10 +527,11 @@ export class StoryRenderer {
    render(vp, ui) {
      const w = vp.w, h = vp.h;
      this.viewport = vp;
@@ -6917,7 +7091,7 @@ index 01ca951..064697b 100644
    }
  
    _render(vp, ui) {
-@@ -458,6 +536,9 @@ export class StoryRenderer {
+@@ -458,6 +542,9 @@ export class StoryRenderer {
      // light's culling mask against that layer. _drawList gives each item its own layer, effect draws pass theirs.
      const frame = { globals, perObject: (t, layer) => this._perObject(t, layer) };
      const fr = this.scene.fieldRenderer;
@@ -6927,7 +7101,7 @@ index 01ca951..064697b 100644
      // main camera
      this.rt.color.bind();
      gl.disable(gl.SCISSOR_TEST); gl.colorMask(true, true, true, true);
-@@ -466,9 +547,11 @@ export class StoryRenderer {
+@@ -466,9 +553,11 @@ export class StoryRenderer {
      if (fr.needsOffscreen()) this._offscreen(frame);
      else {
        this.rt.color.bind();
@@ -7705,8 +7879,59 @@ index 0000000..37c268a
 +    for (const v of hairShadeHue(orange, c, tone)) assert.ok(Number.isFinite(v) && v >= 0);
 +  }
 +});
+diff --git a/tests/unit/story-core.test.mjs b/tests/unit/story-core.test.mjs
+index 0d89c6a..b3484b3 100644
+--- a/tests/unit/story-core.test.mjs
++++ b/tests/unit/story-core.test.mjs
+@@ -466,6 +466,21 @@ test("AdvGlobalVolume: volumes of equal priority blend in registration order", (
+   assert.equal(v.always, true);
+ });
+ 
++test("AdvGlobalVolume.rowGrain: the film grain a PostEffect row brings, apart from the warmup volume's", () => {
++  const v = Object.create(AdvGlobalVolume.prototype);
++  const grain = (x) => ({ components: [{ asset: "FilmGrain", active: true, intensity: { m_OverrideState: 1, m_Value: x } }] });
++  v.warmup = { profile: grain(0.25), enabled: true, weight: 1 };
++  v.all = { profile: null, enabled: false, weight: 1 };
++  v.registered = [v.warmup];
++  const child = { profile: grain(1), enabled: true, weight: 0 };
++  const at = (w) => { child.weight = w; v.addChildVolume(child); v.postLateUpdate(); return [v.stack.FilmGrain.intensity, v.rowGrain]; };
++  assert.deepEqual(at(0), [0.25, 0]);
++  assert.deepEqual(at(0.5), [0.625, 0.5]);                  // 0.125 of it the warmup volume's
++  assert.deepEqual(at(1), [1, 1]);
++  v.removeChildVolume(child); v.postLateUpdate();
++  assert.deepEqual([v.stack.FilmGrain.intensity, v.rowGrain], [0.25, 0]);
++});
++
+ // a stage with the fields the stage methods use (the prefab parts are not needed)
+ const synthStage = ({ focusPoints = [], lightGroups = [], volumeProfiles = [], particleGroups = [] } = {}) => {
+   const st = Object.create(AdvStageData.prototype);
+diff --git a/tests/unit/story-feature-uiparticle.test.mjs b/tests/unit/story-feature-uiparticle.test.mjs
+index a315d16..82eef95 100644
+--- a/tests/unit/story-feature-uiparticle.test.mjs
++++ b/tests/unit/story-feature-uiparticle.test.mjs
+@@ -201,6 +201,10 @@ test("UIParticle: checks at load and at the first draw", async () => {
+                        /f\/Nope is not in the prefab/);
+   const mat = { ...MAT, textures: { ...MAT.textures, _MaskTex: { texture: { texture: "textures/mask.png" } } } };
+   await assert.rejects(setup(frame([uip(), ps(), psr(0, mat)])), /texture _MaskTex/);
++  // a system that gives off nothing (adv_frame_snow's parent, with URP's own particle material): its material is not asked
++  const snow = await setup(frame([uip(), ps({ emission: 0 }), psr(0, mat)]));
++  await snow.show();
++  assert.ok((await snow.draw()).every((it) => it.node.name !== "[generated] UIParticleRenderer"));
+   // no UI camera in the story UI data: the first draw raises, the headless path does not
+   const t = await setup(frame([uip(), ps(), psr()]), { uiCamera: null });
+   await t.show();
+@@ -216,6 +220,9 @@ test("UIParticle: an Animator curve on a ParticleSystem property drives the syst
+   acc.set(12);
+   assert.equal(pp.entries[0].system.emission.rateOverTime.scalar, 12);
+   assert.equal(pp.property(t.f.prefab.node("f"), "ParticleSystem.EmissionModule.rateOverTime.scalar"), null);
++  const loops = pp.property(fx, "ParticleSystem.looping");
++  loops.set(0); assert.equal(pp.entries[0].system.main.looping, false);
++  loops.set(1); assert.equal(pp.entries[0].system.main.looping, true); assert.equal(loops.get(), 1);
+   assert.throws(() => pp.property(fx, "ParticleSystem.LightsModule.ratio"), /not implemented/);
+   disposeStoryFeatures(t.ctx);
+ });
 diff --git a/tests/unit/story-renderer.test.mjs b/tests/unit/story-renderer.test.mjs
-index 3a2e7f8..cbe564c 100644
+index 3a2e7f8..9490042 100644
 --- a/tests/unit/story-renderer.test.mjs
 +++ b/tests/unit/story-renderer.test.mjs
 @@ -10,7 +10,7 @@ import { PlayerLoop } from "../../src/engine/loop.js";
@@ -7718,7 +7943,24 @@ index 3a2e7f8..cbe564c 100644
  import { headlessGL } from "../../scripts/lib/headless.mjs";
  
  const cameraNode = (extra = {}) => ({
-@@ -133,3 +133,13 @@ test("StoryRenderer: the per-object light count follows the layer of each drawn
+@@ -117,6 +117,16 @@ test("FxSpriteRenderer: a program with unity_SpriteColor / unity_SpriteProps tak
+   assert.equal(a.n, 4); assert.equal(b.n, 4);
+ });
+ 
++test("StoryRenderer.grainOptions: the host's option scales the film grain of every frame, not a PostEffect row's", () => {
++  const k = (filmGrain, intensity, rowGrain) => StoryRenderer.prototype.grainOptions.call(
++    { filmGrain, scene: { volume: { stack: { FilmGrain: { intensity } }, rowGrain } } }).grainIntensity * intensity;
++  assert.equal(k(0, 0.25, 0), 0);                           // off: none
++  assert.equal(k(1, 0.25, 0), 0.25);
++  assert.equal(k(0, 1, 1), 1);                              // a glitch row: drawn with the option off too
++  assert.equal(k(0, 0.625, 0.5), 0.5);                      // half faded in
++  assert.equal(k(1, 0.625, 0.5), 0.625);
++});
++
+ test("StoryRenderer: the per-object light count follows the layer of each drawn item", () => {
+   const loop = new PlayerLoop(30);
+   const camera = new AdvCamera(loop, cameraNode());
+@@ -133,3 +143,13 @@ test("StoryRenderer: the per-object light count follows the layer of each drawn
    r._drawList([item(6), item(0), item(12), item(13), item(12, 8)], frame);
    assert.deepEqual(seen, [2, 0, 0, 0, 2]);
  });
@@ -7774,3 +8016,26 @@ index 0000000..397330d
 +  assert.equal(UIImage.build(node,{...img({m_FillMethod:4}),fillAmount:.6},sprite,100).verts.length,12);
 +  assert.equal(UIImage.build(node,{...img({m_FillMethod:4}),fillAmount:1},sprite,100).verts.length,4);
 +});
+diff --git a/tests/unit/uitext.test.mjs b/tests/unit/uitext.test.mjs
+index df7385f..4cb14a1 100644
+--- a/tests/unit/uitext.test.mjs
++++ b/tests/unit/uitext.test.mjs
+@@ -224,6 +224,18 @@ test("autosize shrinks to fit and the preferred width rounds up to 0.01", () =>
+   assert.equal(p.preferredWidth(), F(43.21));                  // trunc((43.2 * 100) + 1) / 100
+ });
+ 
++test("preferred height with autosize: a word wider than the box is measured at the size it shrinks to", () => {
++  const over = { m_enableAutoSizing: 1, m_fontSizeBase: 40, m_fontSizeMin: 10, m_fontSizeMax: 40, m_TextWrappingMode: 1 };
++  const at = (text, w) => {
++    const t = new TMPText(host, { path: "T", rect: { x: 0, y: -100, w, h: 100 } }, record(over));
++    t.setText(text);
++    return t.preferredHeight();
++  };
++  const full = at("AAAAAA", 1000), shrunk = at("AAAAAA", 100);
++  assert.ok(shrunk < full && shrunk > full / 4, `${shrunk} of ${full}`);
++  assert.equal(at("AAAAAA", 1000), full);
++});
++
+ test("preferred height (CalculatePreferredValues): lines, wrapping at the rect width, line spacing, margins", () => {
+   const ph = (text, over = {}, w = 1000) => {
+     const t = new TMPText(host, { path: "T", rect: { x: 0, y: -100, w, h: 100 } }, record(over));

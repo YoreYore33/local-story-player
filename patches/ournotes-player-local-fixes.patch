@@ -3807,10 +3807,10 @@ index 0000000..63fee25
 +};
 diff --git a/src/story/lighting.js b/src/story/lighting.js
 new file mode 100644
-index 0000000..2ad0c1c
+index 0000000..9d86322
 --- /dev/null
 +++ b/src/story/lighting.js
-@@ -0,0 +1,2935 @@
+@@ -0,0 +1,2944 @@
 +import { UnityProgram } from "../engine/glsl.js";
 +import { untracked } from "../engine/gltrack.js";
 +import { GLTarget } from "../engine/texture.js";
@@ -4066,6 +4066,7 @@ index 0000000..2ad0c1c
 +// at that one's, a band of light ran along the outline of the one in front (朋花's sleeve beside 凪's arm, 2026-12-20)
 +// (ch: always this pixel's figure, me.g; its tile once in globals, gTW gTA: main)
 +uniform float uFrontCut;
++uniform float uEarLit;   // the ear as the head hair's own face on the ray toward the light (mineAt); not for the bands lit (sideLight)
 +vec4 gTW = vec4(0.0), gTA = vec4(0.0);
 +vec4 wideAt(vec2 q, float ch) {
 +  vec2 wq = 0.5 + (q - 0.5) * uWideS;
@@ -4160,6 +4161,7 @@ index 0000000..2ad0c1c
 +// it; (the hair) an arm or a hand drawn over it. Counted as this layer where it shows again past it; where not, its
 +// outline taken where that began
 +bool gOver = false;
++bool gFaceLit = false;
 +float gLitHit = 2.0, gFvDist = 2.0, gLitK = 0.0;
 +float mineAt(vec2 q, float ch, float lay) {
 +  vec4 S = wideAt(q, ch);
@@ -4171,6 +4173,13 @@ index 0000000..2ad0c1c
 +  // hair in front of it, a strand over it not an outline)
 +  float sl = layerOf(s.b);
 +  bool m = false;
++  // (uEarLit) on the ray toward the light the ear as the head hair's own face too: the side hair over the ear, hair on
++  // one side of it and the ear on the other, read as a narrow part there only, its lit half left unshaded, the band cut
++  // to half from the ear's top down (愛音 casual_winter_01_outer, turned to the left, the light from the right, ユーザー
++  // 「耳と重なる部分、カゲが削れている」, 2026-12-22). Over the face, no outline there either. (gFaceLit) the face or the
++  // ear there: a narrow gap to it (the back hair seen between the lock and the cheek) gone over as one to the hair (rayHit)
++  bool earIn = uEarLit > 0.5 && gLitRay;
++  gFaceLit = earIn && abs(lay - 5.0) < 0.5 && abs(sl - 2.0) < 0.5;
 +  // (gOverOn: an arm, the hair) an arm of this character there: (an arm) the other, a side known and not this one's;
 +  // (the hair, gSide 0) any. (uArmSide, 2026-12-09) the other arm drawn under this one: not this one (its outline, as
 +  // the body behind an arm; both arms one layer, the one over the other had gone on over it: its band measured from
@@ -4192,11 +4201,11 @@ index 0000000..2ad0c1c
 +  // face and the hair: a lock of back hair drawn over the body and the arm (野乃花 ArtMesh830) took them as behind it,
 +  // their band along it, as its cast shadow. Its own layer, and the head hair's own face, count as it as before.
 +  // uOrdAll 0: the layers' numbers, as before; lighting order "layer")
-+  if (abs(s.g - ch) < 0.02) m = uOrdAll > 0.5 ? abs(sl - lay) < 0.5 || abs(lay - 5.0) < 0.5 && abs(sl - 2.0) < 0.5 && !earOf(s.b) || s.r > gOrd
++  if (abs(s.g - ch) < 0.02) m = uOrdAll > 0.5 ? abs(sl - lay) < 0.5 || abs(lay - 5.0) < 0.5 && abs(sl - 2.0) < 0.5 && (earIn || !earOf(s.b)) || s.r > gOrd
 +                              : lay > 6.5 ? abs(sl - lay) < 0.5 || s.r > gOrd
 +                              : sl > 6.5 ? s.r > gOrd
 +                              : lay > 5.5 ? sl > 5.5 || abs(sl - 5.0) < 0.5 && s.r > gOrd
-+                              : sl > 5.5 ? s.r > gOrd : sl > lay - 0.5 || abs(lay - 5.0) < 0.5 && abs(sl - 2.0) < 0.5 && !earOf(s.b);
++                              : sl > 5.5 ? s.r > gOrd : sl > lay - 0.5 || abs(lay - 5.0) < 0.5 && abs(sl - 2.0) < 0.5 && (earIn || !earOf(s.b));
 +  // (uBodyArm, the body) an arm of its own drawn over it: the body there only where the body itself is drawn under it
 +  // (its outline under the arm the body's own, its band as with no arm there; ユーザー「腕が前にないときの身体のカゲ
 +  // と大体おなじに」, 2026-12-15: 燈 idle, the band cut away by the elbow, the rows going over the arm)
@@ -4451,7 +4460,7 @@ index 0000000..2ad0c1c
 +        if (!arm && j > 8) break;
 +        float d = reach * float(j) / (arm ? 12.0 : 8.0);
 +        vec2 qd = qe + ray * uPx * d;
-+        if (arm ? ownAt(qd, ch) : mineAt(qd, ch, lay) > 0.5 && (!hairSkip || hairAt(qd, ch))) { g = d; break; }
++        if (arm ? ownAt(qd, ch) : mineAt(qd, ch, lay) > 0.5 && (!hairSkip || gFaceLit || hairAt(qd, ch))) { g = d; break; }
 +      }
 +      if (arm) {
 +        float z = g < 0.0 ? 0.0 : 1.0 - smoothstep(max(uEdgeGap.x, 0.75 * reach), reach, g);
@@ -6610,7 +6619,7 @@ index 0000000..2ad0c1c
 +                      uCharOn: V.cwide ? 1 : 0, "uTileW[0]": { v4: V.tileW || new Float32Array(32) },
 +                      "uTileA[0]": { v4: V.tileA || new Float32Array(32) },
 +                      uFieldSize: V.cwide ? [V.cwide.width, V.cwide.height] : V.wide ? [V.wide.width, V.wide.height] : [1, 1],
-+                      uNeckOn: neck ? 1 : 0, uFrontCut: this._sideLit() ? 0 : 1, uEdgeSkin: this._sideLit() ? 1 : this.edgeSkin, uSkinSoft: this._sideLit() ? 0 : this.skinSoft, uSkinTone: this._sideLit() ? 0 : this.skinTone, uNape: this._sideLit() ? 0 : this.nape, uNapeBand: this._split() ? 1 : 0, uBothPass: 0, uFlatOn: 0, uFlatB: 1, uRowOn: 0, uRowSize: [1, 1], uArmSide: this.armSides ? 1 : 0, uOthFar: this.armOverFar ? 1 : 0, uOthSeen: this.armOverSeen ? 1 : 0, uOthLit: this.overLitSkip ? 1 : 0, uHairLit: this._sideLit() ? this.sideLightHair : 0, uLitSoft: litSoft, uThinArm: this.thinArm, uArmTop: this.armTopEdge ? 1 : 0, uBodyArm: this.bodyArmEdge && V.cbody ? 1 : 0, uHandHair: (this.handOverHair ? 1 : 0) + (this.propOverHair ? 2 : 0), uBothLitK: this.bothLitK, uBothLitSoft: this.bothLitSoft, uEdgeHair: this.hair, uHairLight: this.hairLight, uEdgeCloth: this.cloth, uClothLight: this.clothLight, ...cu };
++                      uNeckOn: neck ? 1 : 0, uFrontCut: this._sideLit() ? 0 : 1, uEarLit: this._sideLit() ? 0 : 1, uEdgeSkin: this._sideLit() ? 1 : this.edgeSkin, uSkinSoft: this._sideLit() ? 0 : this.skinSoft, uSkinTone: this._sideLit() ? 0 : this.skinTone, uNape: this._sideLit() ? 0 : this.nape, uNapeBand: this._split() ? 1 : 0, uBothPass: 0, uFlatOn: 0, uFlatB: 1, uRowOn: 0, uRowSize: [1, 1], uArmSide: this.armSides ? 1 : 0, uOthFar: this.armOverFar ? 1 : 0, uOthSeen: this.armOverSeen ? 1 : 0, uOthLit: this.overLitSkip ? 1 : 0, uHairLit: this._sideLit() ? this.sideLightHair : 0, uLitSoft: litSoft, uThinArm: this.thinArm, uArmTop: this.armTopEdge ? 1 : 0, uBodyArm: this.bodyArmEdge && V.cbody ? 1 : 0, uHandHair: (this.handOverHair ? 1 : 0) + (this.propOverHair ? 2 : 0), uBothLitK: this.bothLitK, uBothLitSoft: this.bothLitSoft, uEdgeHair: this.hair, uHairLight: this.hairLight, uEdgeCloth: this.cloth, uClothLight: this.clothLight, ...cu };
 +    const pt = V && [["uInfo", V.info], ["uTone", V.tone], ["uPaint", V.paint], ["uBase", V.base], ["uNorm", V.depth],
 +                     ["uSoft", c.edge > 0.001 ? this._soft(R, V.info) : V.info], ["uWide", V.wide || V.info],
 +                     ["uField", field || V.info], ["uNeckM", neck || V.info], ["uCWide", V.cwide || V.info], ["uCBody", V.cbody || V.cwide || V.info]];

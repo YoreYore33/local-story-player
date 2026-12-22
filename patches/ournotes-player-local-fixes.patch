@@ -3807,10 +3807,10 @@ index 0000000..63fee25
 +};
 diff --git a/src/story/lighting.js b/src/story/lighting.js
 new file mode 100644
-index 0000000..9d86322
+index 0000000..e4051e1
 --- /dev/null
 +++ b/src/story/lighting.js
-@@ -0,0 +1,2944 @@
+@@ -0,0 +1,3003 @@
 +import { UnityProgram } from "../engine/glsl.js";
 +import { untracked } from "../engine/gltrack.js";
 +import { GLTarget } from "../engine/texture.js";
@@ -5395,6 +5395,17 @@ index 0000000..9d86322
 +uniform sampler2D uNear; uniform sampler2D uWide;
 +void main() { o = vec4(texture(uNear, vUv).rgb * 0.55 + texture(uWide, vUv).rgb * 0.9, 0.0); }`;
 +
++// (rimSpread) the rim and the bounce (FS_RIM) blurred, over the figures and the background alike, screened
++const FS_RIM_SPREAD = `#version 300 es
++precision highp float;
++in vec2 vUv;
++out vec4 o;
++uniform sampler2D uNear; uniform sampler2D uWide; uniform float uNearK; uniform float uWideK;
++void main() {
++  vec3 c = texture(uNear, vUv).rgb * uNearK + texture(uWide, vUv).rgb * uWideK;
++  o = vec4(1.0 - exp(-c), 0.0);
++}`;
++
 +const NORM_R = 0.02;                       // the normals averaged over this part of the screen's height
 +const EDGE_WIDE = 0.15;                     // the edge shade sees the figures this far out of the screen (in its heights)
 +const EDGE_WIDE_MAX = 0.3;                  // (size "char") and up to this, by the band of the largest character
@@ -5573,6 +5584,16 @@ index 0000000..9d86322
 +// (sideLight) from this much of `amb` on (the stage editor offers it from the same)
 +export const SIDE_LIGHT_AMB = 0.5;
 +
++// (rimSpread) how much of the rim (the other lights' too, not the bounce) goes blurred over the figure's edge (_spreadRim) on a stage: its own
++// entry's, else rules.rimSpread {default, presets: {name: n}, stages: {name: n}} (app/lighting.json: beside the presets, a
++// change of a preset asks for its stages to be checked again); without either none. Exported for the tests
++export const rimSpreadOf = (rules, name, own, presetName) => {
++  const R = (rules && rules.rimSpread) || {}, P = (rules && rules.presets && presetName && rules.presets[presetName]) || {};
++  const v = [own && own.rimSpread, R.stages && R.stages[name], P.rimSpread, R.presets && R.presets[presetName], R.default].find(Number.isFinite);
++  return v === undefined ? 0 : clamp(v, 0, RIM_SPREAD_MAX);
++};
++const RIM_SPREAD_MAX = 4;
++
 +// the light of a stage from the rules: its own entry over its preset over the default; `category` the game's
 +// category of the stage (its volume profile name without adv_bkg_posteffect_ and _001), `read` the background read.
 +// Exported for the tests.
@@ -5598,6 +5619,7 @@ index 0000000..9d86322
 +  return { preset: presetName || "default", light: p.light.map((v, i) => v * hueLit[i]), shadow: p.shadow.map((v, i) => v * hue[i]),
 +           amb: p.amb, band: p.band, soft: p.soft, cast: p.cast, depth: p.depth, rim: p.rim, rimAmt: p.rimAmt, rimW: p.rimW, dir,
 +           form: p.form, normRim: p.normRim, edge: p.edge, edgeW: p.edgeW, edgeStep: p.edgeStep, edgeDeep: p.edgeDeep, edgeSlope: p.edgeSlope, slope: p.slope, paintSide: p.paintSide,
++           rimSpread: rimSpreadOf(rules, name, own, presetName),
 +           bounce: p.bounce, bounceW: p.bounceW, shade: p.shade, glow: p.glow, glowChar: p.glowChar, glowT: p.glowT,
 +           // a light from a point (a lamp, the karaoke's screen: kind "point"): each character's direction toward it
 +           // from where it stands (a character left of it lit on its right); a light from a direction (the sun, a
@@ -5879,7 +5901,7 @@ index 0000000..9d86322
 +    const H = UnityProgram.share ? sharedOf(this.gl) : this;
 +    if (H !== this && H.progs) { this.progs = H.progs; this.vao = this.gl.createVertexArray(); return true; }
 +    const gl = this.gl, list = { down: FS_DOWN, mul: FS_MUL, partsRows: FS_PARTS_ROWS, partsRays: FS_PARTS_RAYS, partsLit: FS_PARTS_LIT, partsLite: FS_PARTS_LITE, lift: FS_LIFT, rim: FS_RIM, rays: FS_RAYS, raysAdd: FS_RAYS_ADD,
-+                                 glowPick: FS_GLOW_PICK, blur: FS_BLUR, eBlur: FS_EBLUR, glowAdd: FS_GLOW_ADD, edgeSeed: FS_EDGE_SEED,
++                                 glowPick: FS_GLOW_PICK, blur: FS_BLUR, eBlur: FS_EBLUR, glowAdd: FS_GLOW_ADD, rimSpread: FS_RIM_SPREAD, edgeSeed: FS_EDGE_SEED,
 +                                 edgeJfa: FS_EDGE_JFA, flat: FS_FLAT, flatMax: FS_FLAT_MAX };
 +    const ext = this.compileAsync && !sync ? gl.getExtension("KHR_parallel_shader_compile") : null;
 +    if (!H._pending) {
@@ -6074,7 +6096,7 @@ index 0000000..9d86322
 +  _targets(R) {
 +    const S = this.stage, mode = this.mode;
 +    const z = { on: 0, light: [1, 1, 1], shadow: [1, 1, 1], shadeHue: [1, 1, 1], amb: 0, band: 0, soft: 0.5, cast: 0, depth: 1,
-+                deepen: 0, rim: [1, 1, 1], rimAmt: 0, form: 0, normRim: 0, edge: 0, edgeW: 0.03, edgeStep: 12, edgeDeep: 0.3, edgeSlope: 0, slope: 5, paintSide: 0,
++                deepen: 0, rim: [1, 1, 1], rimAmt: 0, rimSpread: 0, form: 0, normRim: 0, edge: 0, edgeW: 0.03, edgeStep: 12, edgeDeep: 0.3, edgeSlope: 0, slope: 5, paintSide: 0,
 +                rimW: 0.004, back: 0, rays: 0, strong: 0, dir: S ? S.dir : [0, 1], src: S ? S.src : [0.5, 0.75],
 +                bounce: 0, bounceW: 0.003, envL: [0, 0, 0], envR: [0, 0, 0], envT: [0, 0, 0], envB: [0, 0, 0],
 +                glow: 0, glowChar: 0, glowT: 0.75, local: 0, side: 0, edgeShade: 0, edgeShadeW: 0.07, edgeShadeSide: 0, edgeBoth: 0, sideLit: 0, sideLitBoth: 0, sideLitK: 1,
@@ -6113,7 +6135,7 @@ index 0000000..9d86322
 +             amb: clamp(S.amb * k * pl(PLUS.amb) + strong * STRONG.amb + back * STRONG.sil, 0, 1),
 +             band: S.band * (1 + strong * (STRONG.band - 1)), soft: S.soft, rim: S.rim,
 +             rimAmt: (S.rimAmt * k * RIM_GAIN + strong * STRONG.rimAmt) * pl(PLUS.rimAmt),
-+             rimW: S.rimW * (1 + back * 0.8) * pl(PLUS.rimW),
++             rimW: S.rimW * (1 + back * 0.8) * pl(PLUS.rimW), rimSpread: S.rimSpread || 0,
 +             back: back * STRONG.back, rays: back * STRONG.rays, strong, dir: S.dir, src: S.src,
 +             bounce: S.bounce * k * (1 - 0.5 * back) * pl(PLUS.bounce), bounceW: S.bounceW,
 +             envL: S.env.l, envR: S.env.r, envT: S.env.t, envB: S.env.b,
@@ -6681,20 +6703,37 @@ index 0000000..9d86322
 +      this._pass(this.progs.lift, target, { uDir: c.dir, uLift: c.paintSide * LIFT }, [["uPaint", V.paint]],
 +                 [gl.ONE_MINUS_DST_COLOR, gl.ONE]);
 +    if (c.rimAmt > 0.005 || c.back > 0.005 || c.bounce > 0.005 || c.x0amt > 0.005 || c.x1amt > 0.005)
-+      this._pass(this.progs.rim, target, { uPx: px, uDir: c.dir, uRimColor: c.rim, uRim: c.rimAmt, uRimW: h * c.rimW * sk,
++      { const ru = { uPx: px, uDir: c.dir, uRimColor: c.rim, uRim: c.rimAmt, uRimW: h * c.rimW * sk,
 +                                           uBack: c.back, uBackW: h * 0.007 * sk, uNormRim: V ? c.normRim : 0,
 +                                           uIds: V ? 1 : 0, ...cu,
 +                                           "uXRim[0]": { v3: new Float32Array([...c.x0rim, ...c.x1rim]) },
 +                                           "uXAmt[0]": { v1: new Float32Array([c.x0amt, c.x1amt]) },
 +                                           "uXG[0]": { v2: new Float32Array([...c.x0dir, ...c.x1dir]) },
 +                                           uBounce: c.bounce, uBounceW: h * c.bounceW * sk, uBounceFace: this.bounceFace,
-+                                           uEnvL: c.envL, uEnvR: c.envR, uEnvT: c.envT, uEnvB: c.envB },
-+                 [["uMask", mask], ["uNorm", V ? V.depth : mask]], [gl.ONE_MINUS_DST_COLOR, gl.ONE]);
++                                           uEnvL: c.envL, uEnvR: c.envR, uEnvT: c.envT, uEnvB: c.envB };
++      const rt = [["uMask", mask], ["uNorm", V ? V.depth : mask]];
++      this._pass(this.progs.rim, target, ru, rt, [gl.ONE_MINUS_DST_COLOR, gl.ONE]);
++      // (rimSpread) the same rims without the bounce (ユーザー 2026-12-22) on a target of its own (each group's added: its
++      // own figures only), spread after them all (rays); as much of it as the group's alpha (_rimK)
++      if (c.rimSpread > 0.005 && (c.rimAmt > 0.005 || c.back > 0.005 || c.x0amt > 0.005 || c.x1amt > 0.005)) {
++        const t = this._target("RimS", Math.max(1, R.size.w >> 1), Math.max(1, R.size.h >> 1));
++        if (!this._rimOn) { t.bind(); gl.disable(gl.SCISSOR_TEST); gl.colorMask(true, true, true, true); gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT); }
++        const f = clamp(this._rimK ?? 1, 0, 1);
++        gl.blendColor(f, f, f, 1);
++        if (f > 0.002) this._pass(this.progs.rim, t, { ...ru, uBounce: 0 }, rt, [gl.CONSTANT_COLOR, gl.ONE]);
++        this._rimOn = true;
++      } }
 +  }
 +
 +  // the offscreen composite's character group in `temp`: its silhouette is the group itself (a copy); with the parts
 +  // style, the frame's parts targets (the part in front of each pixel)
-+  lightGroup(R, temp, member) {
++  // `shown`: the group's alpha, given to it after this: its light spread by it too. Not its brightness: a silhouette
++  // (brightness 0) keeps the spread light round it (ユーザー 2026-12-22)
++  lightGroup(R, temp, member, shown = 1) {
++    this._rimK = shown;
++    try { this._lightGroup(R, temp, member); } finally { this._rimK = 1; }
++  }
++  _lightGroup(R, temp, member) {
 +    if (this.views) {
 +      const of = new Map(R.characters.map((c) => [c.gl, c.ch]));
 +      this.lightCharacters(R, temp, this.views.info, member ? (d) => !!of.get(d) && member(of.get(d)) : null);
@@ -6712,6 +6751,26 @@ index 0000000..9d86322
 +    if (this.why) return;                   // (the lab's why view: the figures' grey and colours as they are)
 +    this._shafts(R, frame, mask);
 +    this._glow(R, mask);
++    if (this._rimOn) this._spreadRim(R);
++    this._rimOn = false;
++  }
++
++  // (rimSpread) the characters' rims of this frame (RimS) blurred near and wide and added over the figures
++  // and the background, not cut to the figure: as strong and of the colours they are, by the stage's rimSpread (ユーザー
++  // 「キャラの輪郭がパキッとしてるから、背景が浮いてしまう」, 2026-12-22). The near about 0.01 of the screen's height, the wide 0.035
++  _spreadRim(R) {
++    const gl = this.gl, W = R.size.w, H = R.size.h, s = H / 1080, k0 = this.cur.rimSpread;
++    const w4 = Math.max(1, W >> 2), h4 = Math.max(1, H >> 2), w8 = Math.max(1, w4 >> 1), h8 = Math.max(1, h4 >> 1);
++    const a = this._target("RimA", w4, h4), b = this._target("RimB", w4, h4), c = this._target("RimC", w8, h8), d = this._target("RimD", w8, h8);
++    this._pass(this.progs.down, a, { uPx: [0.5 / (W >> 1), 0.5 / (H >> 1)] }, [["uSrc", this.rt.RimS]], null);
++    this._pass(this.progs.down, c, { uPx: [0.5 / w4, 0.5 / h4] }, [["uSrc", a]], null);
++    this._pass(this.progs.blur, b, { uStep: [s / w4, 0] }, [["uSrc", a]], null);
++    this._pass(this.progs.blur, a, { uStep: [0, s / h4] }, [["uSrc", b]], null);
++    for (const k of [1, 2]) {
++      this._pass(this.progs.blur, d, { uStep: [k * s / w8, 0] }, [["uSrc", c]], null);
++      this._pass(this.progs.blur, c, { uStep: [0, k * s / h8] }, [["uSrc", d]], null);
++    }
++    this._pass(this.progs.rimSpread, R.rt.color, { uNearK: 0.9 * k0, uWideK: 1.6 * k0 }, [["uNear", a], ["uWide", c]], [gl.ONE_MINUS_DST_COLOR, gl.ONE]);
 +  }
 +
 +  // the glow: the bright parts of the frame (the background's lights, the characters' highlights), blurred near and
@@ -6898,7 +6957,7 @@ index a67a60d..654356d 100644
      this._running = true;
      this._idle = false;
 diff --git a/src/story/renderer.js b/src/story/renderer.js
-index 01ca951..3b19640 100644
+index 01ca951..1d0abb5 100644
 --- a/src/story/renderer.js
 +++ b/src/story/renderer.js
 @@ -1,8 +1,9 @@
@@ -7085,7 +7144,7 @@ index 01ca951..3b19640 100644
 +      // local fork: the scene lighting, onto the group's characters before what the group draws over them
 +      const chars = this._characterItems((ch) => members.has(ch));
 +      this._drawLit([...chars, ...route.groups[k]], chars, frame,
-+                    () => this.lighting.lightGroup(this, R.temp, (ch) => members.has(ch)));
++                    () => this.lighting.lightGroup(this, R.temp, (ch) => members.has(ch), g.alpha));
        if (g.blur > 0) this._blur(R.temp, null, g.blurSize);
        this._composite(R.temp, R.main, "Adv/AlphaBlendPremultiplied", g.alpha, g.brightness);
      });
@@ -7725,15 +7784,15 @@ index 0000000..0357c32
 +});
 diff --git a/tests/unit/lighting.test.mjs b/tests/unit/lighting.test.mjs
 new file mode 100644
-index 0000000..37c268a
+index 0000000..2bd69ce
 --- /dev/null
 +++ b/tests/unit/lighting.test.mjs
-@@ -0,0 +1,162 @@
+@@ -0,0 +1,176 @@
 +// local fork: the scene lighting: the background read, the light of a stage from the rules
 +import test from "node:test";
 +import assert from "node:assert/strict";
 +import { PartsView } from "../../src/story/lighting-parts.js";
-+import { analyzeBackground, resolveStage, DEFAULT_PRESET, StoryLighting, neckColumnOf, hairShadeHue } from "../../src/story/lighting.js";
++import { analyzeBackground, resolveStage, rimSpreadOf, DEFAULT_PRESET, StoryLighting, neckColumnOf, hairShadeHue } from "../../src/story/lighting.js";
 +
 +const image = (w, h, f) => {
 +  const px = new Uint8Array(w * h * 4);
@@ -7890,6 +7949,20 @@ index 0000000..37c268a
 +  for (const c of [[1, 0.9, 0.6], [0.02, 0.02, 0.05], [0, 0, 0], [0.3, 0.1, 0.5]]) {
 +    for (const v of hairShadeHue(orange, c, tone)) assert.ok(Number.isFinite(v) && v >= 0);
 +  }
++});
++
++test("the rim's spread of a stage: its own, the rules' for it, its preset's, the default; none without", () => {
++  const rules = { presets: { stage: {}, room: {}, own: { rimSpread: 0.5 } }, rimSpread: { default: 1, presets: { stage: 2 }, stages: { live: 2 } } };
++  const of = (name, own) => rimSpreadOf(rules, name, own, own && own.p);
++  assert.equal(of("a", { p: "room" }), 1);
++  assert.equal(of("a", { p: "stage" }), 2);
++  assert.equal(of("live", { p: "room" }), 2);
++  assert.equal(of("a", { p: "own" }), 0.5);
++  assert.equal(of("live", { p: "stage", rimSpread: 0 }), 0, "its own, 0 too");
++  assert.equal(of("a", { p: "room", rimSpread: 9 }), 4);
++  assert.equal(rimSpreadOf({ presets: { stage: {} } }, "a", { p: "stage" }, "stage"), 0);
++  const read = { mean: [0.5, 0.5, 0.5], meanL: 0.5, dir: [0, 1], src: [0.5, 0.5] };
++  assert.equal(resolveStage({ ...rules, stages: { a: { p: "stage" } } }, "a", null, read).rimSpread, 2);
 +});
 diff --git a/tests/unit/story-core.test.mjs b/tests/unit/story-core.test.mjs
 index 0d89c6a..b3484b3 100644

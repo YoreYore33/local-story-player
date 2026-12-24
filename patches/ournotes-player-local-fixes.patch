@@ -1865,7 +1865,7 @@ index 0000000..a5651ed
 +               rigOf } = depthKit();
 diff --git a/src/story/lighting-parts.js b/src/story/lighting-parts.js
 new file mode 100644
-index 0000000..1ff1ffb
+index 0000000..a1627b3
 --- /dev/null
 +++ b/src/story/lighting-parts.js
 @@ -0,0 +1,1823 @@
@@ -2115,7 +2115,7 @@ index 0000000..1ff1ffb
 +const TONE_MIN = 0.74;
 +const clamp01 = (v) => (v < 0 ? 0 : v > 1 ? 1 : v);
 +// CIE L* (0..100) of an sRGB colour (0..1): the hair's lightness (lighting.js uHairL)
-+const lstarOf = (c) => {
++export const lstarOf = (c) => {
 +  const y = c.map((v) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4)).reduce((a, v, k) => a + v * [0.2126, 0.7152, 0.0722][k], 0);
 +  return y > 0.008856 ? 116 * Math.cbrt(y) - 16 : 903.3 * y;
 +};
@@ -3855,15 +3855,15 @@ index 0000000..63fee25
 +};
 diff --git a/src/story/lighting.js b/src/story/lighting.js
 new file mode 100644
-index 0000000..ba3f83a
+index 0000000..3f76fb7
 --- /dev/null
 +++ b/src/story/lighting.js
-@@ -0,0 +1,3020 @@
+@@ -0,0 +1,3150 @@
 +import { UnityProgram } from "../engine/glsl.js";
 +import { untracked } from "../engine/gltrack.js";
 +import { GLTarget } from "../engine/texture.js";
 +import { mat4 } from "../engine/math.js";
-+import { PartsView } from "./lighting-parts.js";
++import { PartsView, lstarOf } from "./lighting-parts.js";
 +import { prefetchRig, rigCheck, rigState } from "./lighting-rig.js";
 +
 +// local fork: the scene lighting of the local player (opt-in; off unless the host sets a mode). Not in the game.
@@ -5442,6 +5442,34 @@ index 0000000..ba3f83a
 +  o = w > 0.0 ? s / w : c;          // (r the band, g the soft shade by the neck, FS_PARTS uNapeBand; both: b a the sides)
 +}`;
 +
++// (hairSteady) the smoothed edge shade (uSrc) mixed with the frame before's (uPrev), before its threshold: the hair only
++// (0, 5, 8), where the frame before had the same figure's same layer (uInfoP); uA per figure this frame's share (1: all).
++// A lock's narrow edge or tip shaded one frame, not the next, as the locks over one another move by a pixel (祥子)
++const FS_STEADY = `#version 300 es
++precision highp float;
++in vec2 vUv;
++out vec4 o;
++uniform sampler2D uSrc; uniform sampler2D uPrev; uniform sampler2D uInfo; uniform sampler2D uInfoP;
++uniform float uA[8];
++float layerOf(float b) { return floor((b + 0.5) / 2.0); }
++void main() {
++  o = texture(uSrc, vUv);
++  vec4 I = texture(uInfo, vUv), J = texture(uInfoP, vUv);
++  if (I.a < 0.3 || J.a < 0.3) return;
++  vec3 a = I.rgb / I.a, b = J.rgb / J.a;
++  int id = int(floor(a.g * 16.0 + 0.5)) - 1;
++  float l = layerOf(a.b);
++  if (id < 0 || id > 7 || !(l < 0.5 || abs(l - 5.0) < 0.5 || abs(l - 8.0) < 0.5)) return;
++  if (abs(l - layerOf(b.b)) > 0.5 || abs(a.g - b.g) > 0.02) return;
++  o = mix(texture(uPrev, vUv), o, uA[id]);
++}`;
++const FS_COPY = `#version 300 es
++precision highp float;
++in vec2 vUv;
++out vec4 o;
++uniform sampler2D uSrc;
++void main() { o = texture(uSrc, vUv); }`;
++
 +// the glow onto the camera colour, a near and a wide blur, screened (what is near white already stays as it is)
 +const FS_GLOW_ADD = `#version 300 es
 +precision highp float;
@@ -5522,6 +5550,33 @@ index 0000000..ba3f83a
 +// comes out dull (its colour against HAIR_KEEP of the hair's, HAIR_DULL: all to the first, none from the second) or of
 +// the colour against the hair's (the cosine between them, HAIR_AGAINST: all to the first). One of another hue beside it
 +// and as colourful (愛音's pink violet under a blue) stays the scene's
++// (hairSteady) the characters' keys (a part of the models' names: "sakiko_010") as a list, or null
++export const steadyOf = (v) => { const a = (Array.isArray(v) ? v : v ? [v] : []).filter((n) => typeof n === "string" && n); return a.length ? a : null; };
++// (hairSteady) how much of this frame's shade is taken, by how far the hair moved on the screen in a step (`v`, of the
++// hair's own height) and the steps since the last frame: STEADY_A at rest, all from STEADY_V[1] on (no trail behind a
++// turn of the head, a moving camera), all after a cut or a seek
++const STEADY_A = 0.18, STEADY_V = [0.0006, 0.003], STEADY_GAP = 4;
++export const steadyShare = (v, steps) => {
++  if (!(steps >= 1 && steps <= STEADY_GAP) || !(v >= 0)) return 1;
++  const a = STEADY_A + (1 - STEADY_A) * clamp((v / steps - STEADY_V[0]) / (STEADY_V[1] - STEADY_V[0]), 0, 1);
++  return 1 - (1 - a) ** steps;
++};
++// (hairCap) the share (0..1) of the edge shade at which a hair of the mean colour `base` gets no more than `cap` of L*
++// darker by it: `sh` the shade's multiply over the light, `k` the edge shade's strength on the hair, `amb` how much of
++// the shade lies on all of the figure anyway
++export const hairCapShare = ({ base, sh, k, cap, amb = 0 }) => {
++  if (!(cap > 0) || !(k > 0)) return 1;
++  const at = (q) => lstarOf(base.map((v, i) => clamp(v * (1 - Math.max(amb, q) * (1 - sh[i])), 0, 1))), l0 = at(0);
++  if (l0 - at(k) <= cap) return 1;
++  let a = 0, b = 1;
++  for (let i = 0; i < 20; i++) { const q = (a + b) / 2; if (l0 - at(q * k) > cap) b = q; else a = q; }
++  return (a + b) / 2;
++};
++// the L* that FS_PARTS makes a weakening of `m` (1 none, 0 all) from with uHairLight 0: mix(1, 0, smoothstep(62, 76, L))
++export const hairLOf = (m) => {
++  const y = clamp(1 - m, 0, 1);
++  return 62 + 14 * (0.5 - Math.sin(Math.asin(1 - 2 * y) / 3));
++};
 +const HAIR_KEEP = 1.35, HAIR_TURN = 0.45, HAIR_C = [0.03, 0.1], HAIR_DULL = [0.5, 1], HAIR_AGAINST = [-0.7, 0];
 +const ramp = (v, a, b) => { const t = clamp((v - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
 +export const hairShadeHue = (hue, base, tone, depth = 1, amount = 1) => {
@@ -5774,6 +5829,9 @@ index 0000000..ba3f83a
 +    this.armAcross = false;                 // an arm lying across the body from the far side: no band against the body (uArmX)
 +    this.neckColumn = false;                // the neck's box to where it widens into the shoulders (_neckColumn)
 +    this.armTopEdge = false;                // (armTopEdge) an arm's top lying across the body no outline (uArmTop)
++    this.hairCap = 0;                       // (hairCap) the edge shade on the hair darkens it by this much of L* at most (0: no limit)
++    this.hairSteady = null;                 // (hairSteady) the characters whose hair's edge shade is steadied over the frames (_steady)
++    this._st = null;                        // (hairSteady) the frame before's
 +    this.bareHair = false;                  // (bareHair) the hair's outline read without the parts of its own over it (uTileB)
 +    this.bodyArmEdge = false;               // (bodyArmEdge) the body under an arm measured by the body alone (uBodyArm, CharBody)
 +    this.napeFar = [1, 1];                  // (nape) its oval this much wider away from the light, longer down (uNapeFar)
@@ -5835,7 +5893,7 @@ index 0000000..ba3f83a
 +
 +  // local fork (the parts editor, docs/parts-editor.md): parts, the hand-made layers (app/parts-manual.json;
 +  // lighting-parts.js setOverrides)
-+  configure({ mode, rules, moment, bareHair, bodyToneNear, style, depth, side, why, parts, order, size, nape, hair, hairLight, hairHue, whole, both, bothW, bothTilt, bothSide, armTone, bothLitK, bothLitSoft, sideBoth, sideBothK, cloth, clothLight, edgeSkin, skinSoft, skinTone, lean, edgeHalf, direct, depthUsed, edgeFlat, edgeRows, drawPlan, drawPlanCode, armToneHue, armSides, handOverHair, propOverHair, bodyTone, propTone, faceTone, partsLite, compileAsync, rigAhead, shareShaders, neckFirstFrame, neckByLayer, sheerParts, armOverFar, armOverSeen, overLitSkip, sideLightHair, sideLightSoft, lightHome, bounceFace, faceGap, napeFar, thinArm, armTopEdge, armAcross, neckColumn, readAsync, shadeOnce, cull, batch, bodyArmEdge, ears, setModels } = {}) {
++  configure({ mode, rules, moment, bareHair, bodyToneNear, hairCap, hairSteady, style, depth, side, why, parts, order, size, nape, hair, hairLight, hairHue, whole, both, bothW, bothTilt, bothSide, armTone, bothLitK, bothLitSoft, sideBoth, sideBothK, cloth, clothLight, edgeSkin, skinSoft, skinTone, lean, edgeHalf, direct, depthUsed, edgeFlat, edgeRows, drawPlan, drawPlanCode, armToneHue, armSides, handOverHair, propOverHair, bodyTone, propTone, faceTone, partsLite, compileAsync, rigAhead, shareShaders, neckFirstFrame, neckByLayer, sheerParts, armOverFar, armOverSeen, overLitSkip, sideLightHair, sideLightSoft, lightHome, bounceFace, faceGap, napeFar, thinArm, armTopEdge, armAcross, neckColumn, readAsync, shadeOnce, cull, batch, bodyArmEdge, ears, setModels } = {}) {
 +    // (local fork, 2026-12-10) setModels: the names of the models whose parts are set by hand, or null (all): the
 +    // others get no side shade, edge shade (nor its nape and hair edge) and no hand-set hair shade colour, the
 +    // background's light and shadow colours, rim and bounce as before (docs/languages-and-updates.md 8.3)
@@ -5888,6 +5946,8 @@ index 0000000..ba3f83a
 +    if (batch !== undefined) this.parts.batch = !!batch;
 +    if (armTopEdge !== undefined) { this.armTopEdge = !!armTopEdge; this.cur = null; }
 +    if (bodyToneNear !== undefined) { this.parts.bodyNear = bareTilesOf(bodyToneNear); this.cur = null; }
++    if (hairCap !== undefined) { this.hairCap = Math.max(0, Number(hairCap) || 0); this.cur = null; }
++    if (hairSteady !== undefined) { this.hairSteady = steadyOf(hairSteady); this._st = null; }
 +    if (bareHair !== undefined) { this.bareHair = this.parts.bareTiles = bareTilesOf(bareHair); this.cur = null; }
 +    if (bodyArmEdge !== undefined) { this.bodyArmEdge = this.parts.bodyTiles = !!bodyArmEdge; this.cur = null; }
 +    if (propOverHair !== undefined) { this.propOverHair = !!propOverHair; this.cur = null; }
@@ -5966,7 +6026,7 @@ index 0000000..ba3f83a
 +    const H = UnityProgram.share ? sharedOf(this.gl) : this;
 +    if (H !== this && H.progs) { this.progs = H.progs; this.vao = this.gl.createVertexArray(); return true; }
 +    const gl = this.gl, list = { down: FS_DOWN, mul: FS_MUL, partsRows: FS_PARTS_ROWS, partsRays: FS_PARTS_RAYS, partsLit: FS_PARTS_LIT, partsLite: FS_PARTS_LITE, lift: FS_LIFT, rim: FS_RIM, rays: FS_RAYS, raysAdd: FS_RAYS_ADD,
-+                                 glowPick: FS_GLOW_PICK, blur: FS_BLUR, eBlur: FS_EBLUR, glowAdd: FS_GLOW_ADD, rimSpread: FS_RIM_SPREAD, edgeSeed: FS_EDGE_SEED,
++                                 glowPick: FS_GLOW_PICK, blur: FS_BLUR, eBlur: FS_EBLUR, steady: FS_STEADY, copy: FS_COPY, glowAdd: FS_GLOW_ADD, rimSpread: FS_RIM_SPREAD, edgeSeed: FS_EDGE_SEED,
 +                                 edgeJfa: FS_EDGE_JFA, flat: FS_FLAT, flatMax: FS_FLAT_MAX };
 +    const ext = this.compileAsync && !sync ? gl.getExtension("KHR_parallel_shader_compile") : null;
 +    if (!H._pending) {
@@ -6049,7 +6109,68 @@ index 0000000..ba3f83a
 +    return b;
 +  }
 +
-+  release() { this._readDrop(); this._once = null; for (const t of Object.values(this.rt)) if (t) t.release(); this.rt = {}; this.parts.release(); this.views = null; }
++  // (hairSteady) the smoothed edge shade `e` steadied over the frames on the hair of the characters listed (FS_STEADY);
++  // `e` itself with none of them there. One frame drawn again (another group, a shade recomputed) is mixed with the same
++  // frame before; a change of the light or of the targets' size starts anew
++  _steady(R, V, e, cu) {
++    const T = this._st, share = new Float32Array(8).fill(1);
++    let any = false, frame = 0;
++    const pts = new Map();
++    V.chars.forEach((d, k) => {
++      const n = k < 8 && d && d.ch && d.ch.name;
++      if (!n || !this.hairSteady.some((x) => n.includes(x))) return;
++      any = true; frame = d.ch.loop.frameCount;
++      pts.set(d, null);
++    });
++    if (!any) { this._st = null; return e; }
++    const old = T && T.w === e.width && T.h === e.height ? T : null, again = !!old && old.frame === frame;
++    const S = again ? old : { w: e.width, h: e.height, frame, cur: old ? 1 - old.cur : 0, steps: old ? frame - old.frame : 0, pts, was: old ? old.pts : new Map(), wasKey: old ? old.key : null };
++    S.key = new Map();
++    V.chars.forEach((d, k) => {
++      if (!pts.has(d)) return;
++      const key = [cu["uDirs[0]"].v2[k * 2], cu["uDirs[0]"].v2[k * 2 + 1], cu["uEdgeK[0]"].v1[k], this.cur.edgeShadeW, cu["uBothR[0]"].v1[k]];
++      S.key.set(d, key);
++      const P = again && S.pts.get(d) || this._hairAt(R, d);
++      S.pts.set(d, P);
++      const was = S.was.get(d), wk = S.wasKey && S.wasKey.get(d);
++      if (!P || !was || was.xy.length !== P.xy.length || !wk || wk.some((v, i) => Math.abs(v - key[i]) > 0.02)) return;
++      let m = 0;
++      for (let i = 0; i < P.xy.length; i += 2) m += Math.hypot(P.xy[i] - was.xy[i], P.xy[i + 1] - was.xy[i + 1]);
++      share[k] = steadyShare(m / (P.xy.length / 2) / Math.max(P.h, 1), S.steps);
++    });
++    this._st = S;
++    const to = this._target(`Steady${S.cur}`, e.width, e.height), from = this._target(`Steady${1 - S.cur}`, e.width, e.height);
++    const iTo = this._target(`SteadyInfo${S.cur}`, e.width, e.height), iFrom = this._target(`SteadyInfo${1 - S.cur}`, e.width, e.height);
++    this._pass(this.progs.steady, to, { "uA[0]": { v1: share } }, [["uSrc", e], ["uPrev", from], ["uInfo", V.info], ["uInfoP", iFrom]], null);
++    this._pass(this.progs.copy, iTo, {}, [["uSrc", V.info]], null);
++    return to;
++  }
++
++  // (hairSteady) the hair's points (layers 0, 5, 8; every 4th) on the screen now (px) and the hair's height; null without
++  _hairAt(R, d) {
++    const m = this.parts.models && this.parts.models.get(d), r0 = d.ch.renderers[0];
++    if (!m || !m.lay || !r0 || !R.vp) return null;
++    const M = r0.transform.localToWorld(), at = (x, y) => this._toScreen(R, M, x, y);
++    // (the model's plane: a straight map from its units to the screen)
++    const o = at(0, 0), a = at(1, 0), b = at(0, 1);
++    if (!o || !a || !b) return null;
++    const W = R.size.w, H = R.size.h, ax = (a[0] - o[0]) * W, ay = (a[1] - o[1]) * H, bx = (b[0] - o[0]) * W, by = (b[1] - o[1]) * H, P = d.positions, xy = [];
++    let y0 = Infinity, y1 = -Infinity;
++    d.ch.renderers.forEach((r, i) => {
++      const l = m.man && m.man[i] !== -2 ? m.man[i] : m.lay[i];
++      if (l !== 0 && l !== 5 && l !== 8) return;
++      const s = d.slots[i], end = (s.base + r.uvs.length / 2) * 2;
++      for (let k = s.base * 2; k < end; k += 8) {
++        const y = o[1] * H + P[k] * ay + P[k + 1] * by;
++        xy.push(o[0] * W + P[k] * ax + P[k + 1] * bx, y);
++        if (y < y0) y0 = y;
++        if (y > y1) y1 = y;
++      }
++    });
++    return xy.length ? { xy, h: y1 - y0 } : null;
++  }
++
++  release() { this._readDrop(); this._once = null; this._st = null; for (const t of Object.values(this.rt)) if (t) t.release(); this.rt = {}; this.parts.release(); this.views = null; }
 +
 +  // a character loaded (StoryRenderer.addCharacter): (rigAhead) its rig read ahead in a worker (lighting-rig.js)
 +  prefetch(ch) { if (this.parts.rigAhead && this.mode && !this.failed) prefetchRig(ch); }
@@ -6636,6 +6757,14 @@ index 0000000..ba3f83a
 +        }
 +      }
 +    }
++    // (hairCap) no hair darker by more than that, a pale one's weakening (hairLight) as before: the less of the two, given
++    // as the L* FS_PARTS makes it from (uHairLight 0 then; FS_PARTS as it was, nothing to compile again)
++    if (this.hairCap > 0) for (let k = 0; k < 8; k++) {
++      const d = V ? V.chars[k] : null, hc = d && V.hairC ? V.hairC.get(d) : null;
++      const pale = hl[k] > 0 ? lerp(1, this.hairLight, ramp(hl[k], 62, 76)) : 1;
++      const q = hc ? hairCapShare({ base: hc.base.map((v, i) => v * c.light[i]), sh: hc.tone.map((v, i) => Math.max(v, 0.05) ** c.depth * hh[k * 3 + i]), k: ek[k] * this.hair, cap: this.hairCap, amb: c.amb }) : 1;
++      hl[k] = hairLOf(Math.min(pale, q));
++    }
 +    this.bothU = both || blend || sideLit ? { a: { ...(sideLit ? { uDir: [-c.dir[0], c.dir[1]] } : {}), "uDirs[0]": { v2: bdA }, "uBothW[0]": { v1: bwA } }, b: { "uDirs[0]": { v2: bdB }, "uBothW[0]": { v1: bwB } }, lit: litAny && sideLit !== 1 } : null;
 +    this.armU = { "uArmX[0]": { v2: ax2 } };
 +    this.napeU = { "uNapeX[0]": { v2: cx }, "uNapeY[0]": { v2: cy } };
@@ -6706,7 +6835,7 @@ index 0000000..ba3f83a
 +                      uCharOn: V.cwide ? 1 : 0, "uTileW[0]": { v4: V.tileW || new Float32Array(32) },
 +                      "uTileA[0]": { v4: V.tileA || new Float32Array(32) }, "uTileB[0]": { v4: V.tileB || V.tileA || new Float32Array(32) },
 +                      uFieldSize: V.cwide ? [V.cwide.width, V.cwide.height] : V.wide ? [V.wide.width, V.wide.height] : [1, 1],
-+                      uNeckOn: neck ? 1 : 0, uFrontCut: this._sideLit() ? 0 : 1, uEarLit: this._sideLit() ? 0 : 1, uEdgeSkin: this._sideLit() ? 1 : this.edgeSkin, uSkinSoft: this._sideLit() ? 0 : this.skinSoft, uSkinTone: this._sideLit() ? 0 : this.skinTone, uNape: this._sideLit() ? 0 : this.nape, uNapeBand: this._split() ? 1 : 0, uBothPass: 0, uFlatOn: 0, uFlatB: 1, uRowOn: 0, uRowSize: [1, 1], uArmSide: this.armSides ? 1 : 0, uOthFar: this.armOverFar ? 1 : 0, uOthSeen: this.armOverSeen ? 1 : 0, uOthLit: this.overLitSkip ? 1 : 0, uHairLit: this._sideLit() ? this.sideLightHair : 0, uLitSoft: litSoft, uThinArm: this.thinArm, uArmTop: this.armTopEdge ? 1 : 0, uBodyArm: this.bodyArmEdge && V.cbody ? 1 : 0, uHandHair: (this.handOverHair ? 1 : 0) + (this.propOverHair ? 2 : 0), uBothLitK: this.bothLitK, uBothLitSoft: this.bothLitSoft, uEdgeHair: this.hair, uHairLight: this.hairLight, uEdgeCloth: this.cloth, uClothLight: this.clothLight, ...cu };
++                      uNeckOn: neck ? 1 : 0, uFrontCut: this._sideLit() ? 0 : 1, uEarLit: this._sideLit() ? 0 : 1, uEdgeSkin: this._sideLit() ? 1 : this.edgeSkin, uSkinSoft: this._sideLit() ? 0 : this.skinSoft, uSkinTone: this._sideLit() ? 0 : this.skinTone, uNape: this._sideLit() ? 0 : this.nape, uNapeBand: this._split() ? 1 : 0, uBothPass: 0, uFlatOn: 0, uFlatB: 1, uRowOn: 0, uRowSize: [1, 1], uArmSide: this.armSides ? 1 : 0, uOthFar: this.armOverFar ? 1 : 0, uOthSeen: this.armOverSeen ? 1 : 0, uOthLit: this.overLitSkip ? 1 : 0, uHairLit: this._sideLit() ? this.sideLightHair : 0, uLitSoft: litSoft, uThinArm: this.thinArm, uArmTop: this.armTopEdge ? 1 : 0, uBodyArm: this.bodyArmEdge && V.cbody ? 1 : 0, uHandHair: (this.handOverHair ? 1 : 0) + (this.propOverHair ? 2 : 0), uBothLitK: this.bothLitK, uBothLitSoft: this.bothLitSoft, uEdgeHair: this.hair, uHairLight: this.hairCap > 0 ? 0 : this.hairLight, uEdgeCloth: this.cloth, uClothLight: this.clothLight, ...cu };
 +    const pt = V && [["uInfo", V.info], ["uTone", V.tone], ["uPaint", V.paint], ["uBase", V.base], ["uNorm", V.depth],
 +                     ["uSoft", c.edge > 0.001 ? this._soft(R, V.info) : V.info], ["uWide", V.wide || V.info],
 +                     ["uField", field || V.info], ["uNeckM", neck || V.info], ["uCWide", V.cwide || V.info], ["uCBody", V.cbody || V.cwide || V.info]];
@@ -6740,6 +6869,7 @@ index 0000000..ba3f83a
 +      side({ ...(BU ? BU.a : {}), uBothPass: 1 });
 +      if (BU && BU.lit) side({ uDir: [this._sideLit() ? c.dir[0] : -c.dir[0], c.dir[1]], ...BU.b, uBothPass: 2 });   // (sideBoth: none lit, no pass)
 +      eSm = this._eSmooth(eT, V.info, EDGE_SMOOTH * bw * (half ? 0.5 : 1));   // (its px: the target's)
++      if (this.hairSteady) eSm = this._steady(R, V, eSm, cu);
 +    }
 +    this._once = share ? { V, field, eSm } : null;
 +    // (the lab, why) the figures drawn over in grey and the rules' colours, nothing else on them
@@ -7849,15 +7979,15 @@ index 0000000..0357c32
 +});
 diff --git a/tests/unit/lighting.test.mjs b/tests/unit/lighting.test.mjs
 new file mode 100644
-index 0000000..f4f1206
+index 0000000..ade9396
 --- /dev/null
 +++ b/tests/unit/lighting.test.mjs
-@@ -0,0 +1,189 @@
+@@ -0,0 +1,215 @@
 +// local fork: the scene lighting: the background read, the light of a stage from the rules
 +import test from "node:test";
 +import assert from "node:assert/strict";
 +import { PartsView } from "../../src/story/lighting-parts.js";
-+import { analyzeBackground, resolveStage, rimSpreadOf, DEFAULT_PRESET, StoryLighting, neckColumnOf, hairShadeHue, bareTilesOf } from "../../src/story/lighting.js";
++import { analyzeBackground, resolveStage, rimSpreadOf, DEFAULT_PRESET, StoryLighting, neckColumnOf, hairShadeHue, bareTilesOf, hairCapShare, hairLOf, steadyShare, steadyOf } from "../../src/story/lighting.js";
 +
 +const image = (w, h, f) => {
 +  const px = new Uint8Array(w * h * 4);
@@ -8041,6 +8171,32 @@ index 0000000..f4f1206
 +  assert.deepEqual([...m.keys()], ["a", "b"]);
 +  assert.equal(m.get("a"), null);
 +  assert.ok(m.get("b").has("ArtMesh1"));
++});
++
++test("hairCap: a dark hair's shade held to the cap, a slight one left; the L* handed on gives the same weakening", () => {
++  const Y = (c) => c.map((v) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4)).reduce((s, v, i) => s + v * [0.2126, 0.7152, 0.0722][i], 0);
++  const L = (c) => 116 * Math.cbrt(Y(c)) - 16;
++  const base = [0.55, 0.63, 0.7], sh = [0.42, 0.52, 0.74], k = 0.595, dark = (q) => L(base) - L(base.map((v, i) => v * (1 - q * k * (1 - sh[i]))));
++  assert.ok(dark(1) > 14);
++  const q = hairCapShare({ base, sh, k, cap: 11.5 });
++  assert.ok(Math.abs(dark(q) - 11.5) < 0.05, `${dark(q)}`);
++  assert.equal(hairCapShare({ base, sh: [0.9, 0.9, 0.9], k, cap: 11.5 }), 1);
++  assert.equal(hairCapShare({ base, sh, k, cap: 0 }), 1);
++  for (const m of [1, 0.9, 0.65, 0.3, 0]) {
++    const t = Math.min(1, Math.max(0, (hairLOf(m) - 62) / 14));
++    assert.ok(Math.abs(1 - t * t * (3 - 2 * t) - m) < 1e-6, `${m}`);
++  }
++});
++
++test("hairSteady: mixed at rest, all of this frame's when the hair moves, after a cut or a seek", () => {
++  assert.equal(steadyOf([]), null);
++  assert.equal(steadyOf(null), null);
++  assert.deepEqual(steadyOf(["sakiko_010"]), ["sakiko_010"]);
++  assert.ok(steadyShare(0, 1) < 0.2);
++  assert.ok(steadyShare(0, 2) > steadyShare(0, 1));
++  assert.equal(steadyShare(0.01, 1), 1);
++  for (const n of [0, -3, 30]) assert.equal(steadyShare(0, n), 1);
++  assert.equal(steadyShare(NaN, 1), 1);
 +});
 diff --git a/tests/unit/story-core.test.mjs b/tests/unit/story-core.test.mjs
 index 0d89c6a..b3484b3 100644

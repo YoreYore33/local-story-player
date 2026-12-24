@@ -1865,10 +1865,10 @@ index 0000000..a5651ed
 +               rigOf } = depthKit();
 diff --git a/src/story/lighting-parts.js b/src/story/lighting-parts.js
 new file mode 100644
-index 0000000..79bbd7e
+index 0000000..4154bd2
 --- /dev/null
 +++ b/src/story/lighting-parts.js
-@@ -0,0 +1,1775 @@
+@@ -0,0 +1,1818 @@
 +import { UnityProgram, sharedProgram } from "../engine/glsl.js";
 +import { untracked } from "../engine/gltrack.js";
 +import { GLTarget } from "../engine/texture.js";
@@ -2134,6 +2134,7 @@ index 0000000..79bbd7e
 +// (armSides) the info's b added by lighting-depth.js armParts' value (2 the left arm, 3 the right)
 +const CULL_EDGE = 1.01;                    // (cull) the screen's edge in clip units, a little out of it
 +const ARM_SIDE_B = [0, 0, 0.125, 0.25];
++const PROP_HAIR_B = 0.125;               // (bareHair's ids) added to the info's b of an ornament set as the hair (lighting.js ornamentOf)
 +const toneKey = (c) => [0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2], 3 * (c[0] - c[1]), 3 * (c[1] - c[2])];
 +// (faceTone) the model's skin shadow colour: the multiplies' of its skin with one of its own (a hand, the neck, the
 +// legs), by their sizes: warm, its shadow colour warm, its colour nearer the face's than the hair's; like the face
@@ -2252,6 +2253,7 @@ index 0000000..79bbd7e
 +    this.picked = null;                    // ... and the items it numbers (1 + their index)
 +    this.ears = false;                     // (ears) an ear found (m.ear): the info's b + 0.125 in the face's layer (lighting.js earOf)
 +    this.bodyTiles = false;                // (bodyTiles) each figure's body alone too, in its tiles (CharBody)
++    this.bareTiles = false;                // (bareHair: true all, or a Map of model name -> null | the Set of its ornaments' ids) each figure without the parts of its own over its hair too (tileB)
 +    this.tiles = null;                     // Live2DDrawing -> its box on the screen [x0, y0, x1, y1] (uv from the bottom
 +                                           // left; lighting.js _tileOf): each figure drawn on its own in it (CharWide)
 +    this.models = new WeakMap();           // Live2DDrawing -> {tone: Float32Array(n * 3), caster: Uint8Array(n)}
@@ -3317,6 +3319,14 @@ index 0000000..79bbd7e
 +    // in the info the neck is the body (1): the body's edge shade goes on over it as over the body, no outline between
 +    // them, and no seam pixel read as another layer (the neck's half-transparent edge over the body mixes their b: 4 and
 +    // 1 read as 2 or 3, the head). The neck's own 4 only for its cover below
++    // (bareTiles' ids) an ornament set as the hair for its shade colour (0, 5, 8): shaded as set, marked in the info
++    // (PROP_HAIR_B); the hair's second tile without it
++    const named = this.bareTiles instanceof Map ? this.bareTiles : null;
++    const ornament = (it, l) => {
++      if (!named || l !== 0 && l !== 5 && l !== 8) return false;
++      const ids = named.get(it.drawing.ch.name);
++      return !!ids && ids.has(it.renderer.id);
++    };
 +    const infoLayer = (it, m) => { const l = layerOf(it, m); return l === 4 ? 1 : l; };
 +    // the info's b: caster + 2 x the info's layer, and (armSides) an arm's side (+ 0.125 the left, + 0.25 the right;
 +    // lighting.js armSideOf). The same in the info, the wide and each figure's wide (CharWide: the edge shade's rays
@@ -3324,6 +3334,7 @@ index 0000000..79bbd7e
 +    const infoB = (it, m) => {
 +      const i = it.renderer.index, il = infoLayer(it, m);
 +      return m.caster[i] + 2 * il + (this.armSides && il === 6 && m.arm ? ARM_SIDE_B[m.arm[i]] || 0 : 0) + (il === 2 && m.ear && m.ear[i] ? 0.125 : 0)
++        + (ornament(it, il) ? PROP_HAIR_B : 0)
 +        + (this.skinParts && (il === 1 || il === 6) && m.skin && m.skin[i] >= SKIN_PART ? SKIN_B : 0);
 +    };
 +    // the skin drawn over the face reaching below it (_neckOf: overlay) left out of the info (and the cover, the wide)
@@ -3524,7 +3535,7 @@ index 0000000..79bbd7e
 +    // over the wide view, at its scale, in a tile of one target (CharWide), the tiles side by side in rows PAD px apart.
 +    // The edge shade looks for a figure's outline there: its own, not one guessed from the figures behind it (lighting.js
 +    // wideAt: where one in front covers it on the screen, that one's edge)
-+    let cwide = null, cbody = null, tileW = null, tileA = null;
++    let cwide = null, cbody = null, tileW = null, tileA = null, tileB = null, bareY = 1e9;
 +    if (wide && this.tiles) {
 +      const W = wide.width, H = wide.height, PAD = 8, rects = [];
 +      for (const [d, k] of chars) {
@@ -3535,9 +3546,38 @@ index 0000000..79bbd7e
 +      }
 +      const maxW = Math.min(gl.getParameter(gl.MAX_TEXTURE_SIZE), Math.max(2 * W, ...rects.map((r) => r.w + 2 * PAD)));
 +      let x = PAD, y = PAD, rowH = 0, aw = 0;
-+      for (const r of [...rects].sort((a, b) => b.h - a.h)) {
-+        if (x + r.w + PAD > maxW) { x = PAD; y += rowH + PAD; rowH = 0; }
-+        r.ax = x; r.ay = y; x += r.w + PAD; rowH = Math.max(rowH, r.h); aw = Math.max(aw, x);
++      const lay = (l) => {
++        for (const r of l.sort((a, b) => b.h - a.h)) {
++          if (x + r.w + PAD > maxW) { x = PAD; y += rowH + PAD; rowH = 0; }
++          r.ax = x; r.ay = y; x += r.w + PAD; rowH = Math.max(rowH, r.h); aw = Math.max(aw, x);
++        }
++      };
++      lay([...rects]);
++      // (bareTiles) a figure with parts of its own (7: flowers on the hair, a ribbon, a thing held) drawn over its hair (0, 5) a
++      // second time without them, in rows of their own from bareY on: what its hair's outline is read in (lighting.js
++      // uTileB), the hair as it is under them. Its band had followed their outline as if they cast a shadow (汐見 蛍
++      // live_01's flowers, ユーザー「別の部品が前にあるときにオチカゲが発生するのが間違い」, 2026-12-25). Not the hair's
++      // own (8: hanging locks, 祥子's twintails): without them the back hair's outline is not the figure's, a patch by the chin
++      const over = new Map();               // drawing -> the parts left out of its second tile
++      if (this.bareTiles) {
++        const first = new Map();
++        for (const it of items) {
++          if (isMultiply(it.renderer)) continue;
++          const d = it.drawing;
++          if (this.bareTiles !== true && !this.bareTiles.has(d.ch.name)) continue;
++          const m = this.model(d);
++          if (left(it, m)) continue;
++          const l = infoLayer(it, m);
++          const o = ornament(it, l);
++          if (!o && (l === 0 || l === 5 || l === 8)) { if (!first.has(d)) first.set(d, true); }
++          else if ((o || l === 7) && first.has(d)) { if (!over.has(d)) over.set(d, new Set()); over.get(d).add(it); }
++        }
++        const more = rects.filter((r) => over.has(r.d)).map((r) => ({ ...r, bare: true }));
++        if (more.length) {
++          x = PAD; y += rowH + PAD; rowH = 0; bareY = y - PAD / 2;
++          lay([...more]);
++          rects.push(...more);
++        }
 +      }
 +      // (its size in steps of 256: not made again as the figures move)
 +      const AW = Math.max(256, Math.ceil(aw / 256) * 256), AH = Math.max(256, Math.ceil((y + rowH + PAD) / 256) * 256);
@@ -3548,7 +3588,7 @@ index 0000000..79bbd7e
 +      gl.enable(gl.BLEND); gl.blendEquation(gl.FUNC_ADD); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
 +      gl.enable(gl.SCISSOR_TEST);
 +      // per figure k - 1: its box over the wide view (uv) and where that is in CharWide (its corner, the scale)
-+      tileW = new Float32Array(32).fill(0); tileA = new Float32Array(32).fill(0);
++      tileW = new Float32Array(32).fill(0); tileA = new Float32Array(32).fill(0); tileB = new Float32Array(32).fill(0);
 +      for (let j = 0; j < 8; j++) { tileW[j * 4] = 1; tileW[j * 4 + 1] = 1; }      // none: an empty box
 +      const VP = Float32Array.from(frame.globals.unity_MatrixVP);
 +      for (let c = 0; c < 4; c++) { VP[c * 4] *= wideS[0]; VP[c * 4 + 1] *= wideS[1]; }
@@ -3562,12 +3602,12 @@ index 0000000..79bbd7e
 +        r.clip = [(2 * (r.x0 - 2) / W - 1) / wideS[0], (2 * (r.y0 - 2) / H - 1) / wideS[1], (2 * (r.x1 + 2) / W - 1) / wideS[0], (2 * (r.y1 + 2) / H - 1) / wideS[1]];
 +        const tileRuns = T ? [] : null;
 +        if (T) for (const it of items) {
-+          if (it.drawing !== r.d || isMultiply(it.renderer) || left(it, this.model(r.d)) || culled(it, r.clip)) continue;
++          if (it.drawing !== r.d || isMultiply(it.renderer) || r.bare && over.get(r.d).has(it) || left(it, this.model(r.d)) || culled(it, r.clip)) continue;
 +          add(tileRuns, it);
 +        }
 +        const drawTile = (mode) => { if (T) { this._batchDraw("tile", tileRuns, T, 0, { VP, view: [W / 2, H / 2], mode }); return; } pass(); for (const it of items) {
 +          const rr = it.renderer;
-+          if (it.drawing !== r.d || isMultiply(rr)) continue;
++          if (it.drawing !== r.d || isMultiply(rr) || r.bare && over.get(r.d).has(it)) continue;
 +          const q = fast ? recOf(it) : null, m = q ? q.m : this.model(r.d), prog = q ? q.prog : this._prog(variant(rr), 0), i = rr.index;
 +          if (left(it, m) || culled(it, r.clip)) continue;
 +          put(prog, it, xi(order.get(it), r.k / 16, infoB(it, m), sheerMode(m, i, mode), 0, 0, 0, 0, 0, 0, W / 2, H / 2, this._noMap()), globals);
@@ -3580,7 +3620,9 @@ index 0000000..79bbd7e
 +        const j = r.k - 1;
 +        if (j >= 0 && j < 8) {
 +          tileW.set([r.x0 / W, r.y0 / H, r.x1 / W, r.y1 / H], j * 4);
-+          tileA.set([(r.ax - r.x0) / AW, (r.ay - r.y0) / AH, W / AW, H / AH], j * 4);
++          const at = [(r.ax - r.x0) / AW, (r.ay - r.y0) / AH, W / AW, H / AH];
++          if (!r.bare) tileA.set(at, j * 4);
++          tileB.set(at, j * 4);             // (the second one after its first: the first's without one)
 +        }
 +      }
 +      // (bodyTiles) each figure's body (the info's layer 1) alone again, in the same tiles (CharBody): the edge shade
@@ -3594,6 +3636,7 @@ index 0000000..79bbd7e
 +        gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
 +        gl.enable(gl.SCISSOR_TEST);
 +        for (const r of rects) {
++          if (r.bare) continue;             // (read by the body and the arms only)
 +          gl.viewport(r.ax - r.x0, r.ay - r.y0, W, H); gl.scissor(r.ax, r.ay, r.w, r.h);
 +          pass();
 +          const bodyRuns = [];
@@ -3637,7 +3680,7 @@ index 0000000..79bbd7e
 +    gl.blendEquation(gl.FUNC_ADD); gl.disable(gl.BLEND);
 +    for (const d of used) { d.last.prog = null; d.last.state = null; d.last.vao = null; }
 +    // chars: the drawings in the order of their number in the info target (g = (k + 1) / 16 for chars[k])
-+    return used.size ? { info, tone, base, paint, depth, wide, wideS, cwide, cbody, tileW, tileA, neck: neckT, pick: pickT, order: n, chars: [...chars.keys()],
++    return used.size ? { info, tone, base, paint, depth, wide, wideS, cwide, cbody, tileW, tileA, tileB, bareY, neck: neckT, pick: pickT, order: n, chars: [...chars.keys()],
 +                           hairL: new Map([...hairAcc].map(([d, a]) => [d, a[3] > 0 ? lstarOf([a[0] / a[3], a[1] / a[3], a[2] / a[3]]) : 0])),
 +                           // (hairHue) the same hair's colour and shadow colour: { base, tone }
 +                           hairC: new Map([...hairCol].filter(([, a]) => a[6] > 0).map(([d, a]) =>
@@ -3807,10 +3850,10 @@ index 0000000..63fee25
 +};
 diff --git a/src/story/lighting.js b/src/story/lighting.js
 new file mode 100644
-index 0000000..e4051e1
+index 0000000..4a3ac07
 --- /dev/null
 +++ b/src/story/lighting.js
-@@ -0,0 +1,3003 @@
+@@ -0,0 +1,3019 @@
 +import { UnityProgram } from "../engine/glsl.js";
 +import { untracked } from "../engine/gltrack.js";
 +import { GLTarget } from "../engine/texture.js";
@@ -4049,7 +4092,10 @@ index 0000000..e4051e1
 +// (uFieldSize its pixels)
 +// (uBodyArm) each figure's body (1) alone in tiles as uCWide's (lighting-parts.js CharBody: only its cover read)
 +uniform sampler2D uCBody;
-+uniform sampler2D uCWide; uniform float uCharOn; uniform vec4 uTileW[8]; uniform vec4 uTileA[8]; uniform vec2 uFieldSize;
++uniform sampler2D uCWide; uniform float uCharOn; uniform vec4 uTileW[8]; uniform vec4 uTileA[8];
++// (bareHair) figure k once more without the parts of its own over its hair (lighting-parts.js bareTiles): where the hair
++// (0, 5, 8) reads its outline; uTileA[k] where it has none
++uniform vec4 uTileB[8]; uniform vec2 uFieldSize;
 +int gK = 0;   // this pixel's character
 +// the lengths in pixels (the uniforms ...0) by this pixel's character's size on the screen (uCharS: its factor; 1 by the
 +// screen's height, StoryLighting size), set first in main
@@ -4089,7 +4135,7 @@ index 0000000..e4051e1
 +// where the edge field is for q (the screen's uv), for this pixel's character
 +vec2 fieldUv(vec2 q) {
 +  vec2 wq = 0.5 + (q - 0.5) * uWideS;
-+  return uCharOn > 0.5 ? uTileA[gK].xy + wq * uTileA[gK].zw : wq;
++  return uCharOn > 0.5 ? gTA.xy + wq * gTA.zw : wq;
 +}
 +vec2 gDir; float gKey;   // this pixel's character's
 +uniform vec3 uHairHue[8];   // (hairHue) the scene's hue in the shades of each figure's hair (0, 5, 8): hairShadeHue
@@ -4138,6 +4184,8 @@ index 0000000..e4051e1
 +float layerOf(float b) { return floor((b + 0.5) / 2.0); }
 +// (ears, lighting-parts.js) an ear in the face's layer (b + 0.125): not the head hair's own face
 +bool earOf(float b) { return fract(b) > 0.06; }
++// an ornament set as the hair (0, 5, 8; bareHair's ids, lighting-parts.js PROP_HAIR_B)
++bool ornamentOf(float b) { return abs(fract(b) - 0.125) < 0.06; }
 +// (uArmSide) an arm's side from the info's b (its fraction: caster + 2 x layer whole): 1 the left, 2 the right, 0 none
 +float armSideOf(float b) { return floor(fract(b) * 8.0 + 0.5); }
 +// (edgeSkin) a part of the body or the arms that is skin (b + 1/32: lighting-parts.js skinParts)
@@ -4625,8 +4673,8 @@ index 0000000..e4051e1
 +  if (w0.x < T.x || w0.y < T.y || w1.x > T.z || w1.y > T.w) return false;
 +  vec2 tz = vec2(textureSize(uCWide, 0));
 +  ivec2 fz = textureSize(uFlatT, 0) - 1;
-+  ivec2 a0 = clamp(ivec2(floor((uTileA[k].xy + w0 * uTileA[k].zw) * tz / uFlatB)), ivec2(0), fz);
-+  ivec2 a1 = clamp(ivec2(floor((uTileA[k].xy + w1 * uTileA[k].zw) * tz / uFlatB)), ivec2(0), fz);
++  ivec2 a0 = clamp(ivec2(floor((gTA.xy + w0 * gTA.zw) * tz / uFlatB)), ivec2(0), fz);
++  ivec2 a1 = clamp(ivec2(floor((gTA.xy + w1 * gTA.zw) * tz / uFlatB)), ivec2(0), fz);
 +  if (a1.x - a0.x > 15 || a1.y - a0.y > 7) return false;
 +  for (int y = 0; y <= 7; y++) {
 +    if (a0.y + y > a1.y) break;
@@ -4635,7 +4683,7 @@ index 0000000..e4051e1
 +      if (texelFetch(uFlatT, a0 + ivec2(x, y), 0).r > 0.5) return false;
 +    }
 +  }
-+  vec4 S = texture(uCWide, uTileA[k].xy + (0.5 + (c - 0.5) * uWideS) * uTileA[k].zw);
++  vec4 S = texture(uCWide, gTA.xy + (0.5 + (c - 0.5) * uWideS) * gTA.zw);
 +  if (S.a < 0.3 || abs(layerOf(S.b / S.a) - lay) > 0.5) return false;
 +  // the info, on the screen only (wideAt reads it there): one figure all over, this one or none covering
 +  ivec2 iz = textureSize(uFlatI, 0) - 1;
@@ -4693,6 +4741,7 @@ index 0000000..e4051e1
 +      top = max(top, sl);
 +    }
 +    if (!same && top >= 0.0) lay = top;
++    if ((abs(lay) < 0.5 || abs(lay - 5.0) < 0.5 || abs(lay - 8.0) < 0.5) && !ornamentOf(me.b)) gTA = uTileB[k];
 +    // (the neck is the body in the info, lighting-parts.js: the body's edge shade goes on over it, no seam)
 +    float layE = lay;
 +    float lSoft = litSoftOf(lay);
@@ -5320,6 +5369,7 @@ index 0000000..e4051e1
 +in vec2 vUv;
 +out vec4 o;
 +uniform sampler2D uWide; uniform sampler2D uSrc; uniform vec2 uSize; uniform float uStep;
++uniform float uBareY;   // (bareHair) a figure's second tiles from this y on: not from one of its tiles to the other
 +float layerOf(float b) { return floor((b + 0.5) / 2.0); }
 +void main() {
 +  vec4 I = texture(uWide, vUv);
@@ -5332,7 +5382,7 @@ index 0000000..e4051e1
 +  float bd = 1e20;
 +  for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
 +    vec4 c = texture(uSrc, vUv + vec2(float(x), float(y)) * uStep / uSize);
-+    if (c.x < 0.0) continue;
++    if (c.x < 0.0 || (c.y < uBareY) != (p.y < uBareY)) continue;
 +    vec4 S = texture(uWide, c.xy / uSize);
 +    float sl = layerOf(S.b / S.a);
 +    if (S.a < 0.3 || abs(S.g / S.a - me.g) > 0.02 || abs(sl - lay) > 0.5) continue;
@@ -5451,6 +5501,13 @@ index 0000000..e4051e1
 +                                              // lights (lights: [{kind, src | dir, rim, amt}], 2 at most)
 +                                              bounce: 0.35, bounceW: 0.003, local: 0, kind: "dir", shade: 0, glow: 0.1,
 +                                              glowChar: 0.05, glowT: 0.75, side: 0.4, edgeShade: 0, edgeShadeW: 0.07, edgeShadeSide: 0, lights: [] });
++// (bareHair) false | true (all) | the models' names | { a model's name: true | its ornaments' ids (set as the hair for
++// their shade colour) } -> lighting-parts.js bareTiles
++export const bareTilesOf = (v) => {
++  if (!v || v === true) return !!v;
++  const e = Array.isArray(v) ? v.map((n) => [n, true]) : Object.entries(v).filter((x) => x[1]);
++  return e.length > 0 && new Map(e.map(([n, ids]) => [n, Array.isArray(ids) ? new Set(ids) : null]));
++};
 +// (hairHue) the scene's hue (shadeHue, multiplied into the shades) fitted to a hair of the mean colour `base` and shadow
 +// colour `tone` (sRGB 0..1). A hue against a colourful hair's own takes its colour away: 祥子's light blue under the orange
 +// of adv_bkg_stage_000133 a grey brown (the user's, 2026-12-19; 愛音 and 燈, pale hair, fine), where the artist's painted
@@ -5712,6 +5769,7 @@ index 0000000..e4051e1
 +    this.armAcross = false;                 // an arm lying across the body from the far side: no band against the body (uArmX)
 +    this.neckColumn = false;                // the neck's box to where it widens into the shoulders (_neckColumn)
 +    this.armTopEdge = false;                // (armTopEdge) an arm's top lying across the body no outline (uArmTop)
++    this.bareHair = false;                  // (bareHair) the hair's outline read without the parts of its own over it (uTileB)
 +    this.bodyArmEdge = false;               // (bodyArmEdge) the body under an arm measured by the body alone (uBodyArm, CharBody)
 +    this.napeFar = [1, 1];                  // (nape) its oval this much wider away from the light, longer down (uNapeFar)
 +    this.hairHue = 0;                       // (hairShadeHue) the scene's hue in the hair's shades fitted to the hair's colour (0 as it is .. 1)
@@ -5772,7 +5830,7 @@ index 0000000..e4051e1
 +
 +  // local fork (the parts editor, docs/parts-editor.md): parts, the hand-made layers (app/parts-manual.json;
 +  // lighting-parts.js setOverrides)
-+  configure({ mode, rules, moment, style, depth, side, why, parts, order, size, nape, hair, hairLight, hairHue, whole, both, bothW, bothTilt, bothSide, armTone, bothLitK, bothLitSoft, sideBoth, sideBothK, cloth, clothLight, edgeSkin, skinSoft, skinTone, lean, edgeHalf, direct, depthUsed, edgeFlat, edgeRows, drawPlan, drawPlanCode, armToneHue, armSides, handOverHair, propOverHair, bodyTone, propTone, faceTone, partsLite, compileAsync, rigAhead, shareShaders, neckFirstFrame, neckByLayer, sheerParts, armOverFar, armOverSeen, overLitSkip, sideLightHair, sideLightSoft, lightHome, bounceFace, faceGap, napeFar, thinArm, armTopEdge, armAcross, neckColumn, readAsync, shadeOnce, cull, batch, bodyArmEdge, ears, setModels } = {}) {
++  configure({ mode, rules, moment, bareHair, style, depth, side, why, parts, order, size, nape, hair, hairLight, hairHue, whole, both, bothW, bothTilt, bothSide, armTone, bothLitK, bothLitSoft, sideBoth, sideBothK, cloth, clothLight, edgeSkin, skinSoft, skinTone, lean, edgeHalf, direct, depthUsed, edgeFlat, edgeRows, drawPlan, drawPlanCode, armToneHue, armSides, handOverHair, propOverHair, bodyTone, propTone, faceTone, partsLite, compileAsync, rigAhead, shareShaders, neckFirstFrame, neckByLayer, sheerParts, armOverFar, armOverSeen, overLitSkip, sideLightHair, sideLightSoft, lightHome, bounceFace, faceGap, napeFar, thinArm, armTopEdge, armAcross, neckColumn, readAsync, shadeOnce, cull, batch, bodyArmEdge, ears, setModels } = {}) {
 +    // (local fork, 2026-12-10) setModels: the names of the models whose parts are set by hand, or null (all): the
 +    // others get no side shade, edge shade (nor its nape and hair edge) and no hand-set hair shade colour, the
 +    // background's light and shadow colours, rim and bounce as before (docs/languages-and-updates.md 8.3)
@@ -5824,6 +5882,7 @@ index 0000000..e4051e1
 +    if (cull !== undefined) this.cull = this.parts.cull = !!cull;
 +    if (batch !== undefined) this.parts.batch = !!batch;
 +    if (armTopEdge !== undefined) { this.armTopEdge = !!armTopEdge; this.cur = null; }
++    if (bareHair !== undefined) { this.bareHair = this.parts.bareTiles = bareTilesOf(bareHair); this.cur = null; }
 +    if (bodyArmEdge !== undefined) { this.bodyArmEdge = this.parts.bodyTiles = !!bodyArmEdge; this.cur = null; }
 +    if (propOverHair !== undefined) { this.propOverHair = !!propOverHair; this.cur = null; }
 +    if (partsLite !== undefined) this.partsLite = !!partsLite;
@@ -5948,7 +6007,7 @@ index 0000000..e4051e1
 +    let step = 1;
 +    while (step * 2 <= reach) step *= 2;
 +    for (const s of [...(function* () { for (let k = step; k >= 1; k >>= 1) yield k; })(), 1]) {   // JFA+1
-+      this._pass(this.progs.edgeJfa, b, { uSize: [W, H], uStep: s }, [["uWide", src], ["uSrc", a]], null);
++      this._pass(this.progs.edgeJfa, b, { uSize: [W, H], uStep: s, uBareY: V.cwide && V.bareY || 1e9 }, [["uWide", src], ["uSrc", a]], null);
 +      [a, b] = [b, a];
 +    }
 +    return a;
@@ -6639,7 +6698,7 @@ index 0000000..e4051e1
 +                      uWideOn: V.wide ? 1 : 0, uWideS: V.wideS || [1, 1],
 +                      uWideSize: V.wide ? [V.wide.width, V.wide.height] : [1, 1],
 +                      uCharOn: V.cwide ? 1 : 0, "uTileW[0]": { v4: V.tileW || new Float32Array(32) },
-+                      "uTileA[0]": { v4: V.tileA || new Float32Array(32) },
++                      "uTileA[0]": { v4: V.tileA || new Float32Array(32) }, "uTileB[0]": { v4: V.tileB || V.tileA || new Float32Array(32) },
 +                      uFieldSize: V.cwide ? [V.cwide.width, V.cwide.height] : V.wide ? [V.wide.width, V.wide.height] : [1, 1],
 +                      uNeckOn: neck ? 1 : 0, uFrontCut: this._sideLit() ? 0 : 1, uEarLit: this._sideLit() ? 0 : 1, uEdgeSkin: this._sideLit() ? 1 : this.edgeSkin, uSkinSoft: this._sideLit() ? 0 : this.skinSoft, uSkinTone: this._sideLit() ? 0 : this.skinTone, uNape: this._sideLit() ? 0 : this.nape, uNapeBand: this._split() ? 1 : 0, uBothPass: 0, uFlatOn: 0, uFlatB: 1, uRowOn: 0, uRowSize: [1, 1], uArmSide: this.armSides ? 1 : 0, uOthFar: this.armOverFar ? 1 : 0, uOthSeen: this.armOverSeen ? 1 : 0, uOthLit: this.overLitSkip ? 1 : 0, uHairLit: this._sideLit() ? this.sideLightHair : 0, uLitSoft: litSoft, uThinArm: this.thinArm, uArmTop: this.armTopEdge ? 1 : 0, uBodyArm: this.bodyArmEdge && V.cbody ? 1 : 0, uHandHair: (this.handOverHair ? 1 : 0) + (this.propOverHair ? 2 : 0), uBothLitK: this.bothLitK, uBothLitSoft: this.bothLitSoft, uEdgeHair: this.hair, uHairLight: this.hairLight, uEdgeCloth: this.cloth, uClothLight: this.clothLight, ...cu };
 +    const pt = V && [["uInfo", V.info], ["uTone", V.tone], ["uPaint", V.paint], ["uBase", V.base], ["uNorm", V.depth],
@@ -7784,15 +7843,15 @@ index 0000000..0357c32
 +});
 diff --git a/tests/unit/lighting.test.mjs b/tests/unit/lighting.test.mjs
 new file mode 100644
-index 0000000..2bd69ce
+index 0000000..f4f1206
 --- /dev/null
 +++ b/tests/unit/lighting.test.mjs
-@@ -0,0 +1,176 @@
+@@ -0,0 +1,189 @@
 +// local fork: the scene lighting: the background read, the light of a stage from the rules
 +import test from "node:test";
 +import assert from "node:assert/strict";
 +import { PartsView } from "../../src/story/lighting-parts.js";
-+import { analyzeBackground, resolveStage, rimSpreadOf, DEFAULT_PRESET, StoryLighting, neckColumnOf, hairShadeHue } from "../../src/story/lighting.js";
++import { analyzeBackground, resolveStage, rimSpreadOf, DEFAULT_PRESET, StoryLighting, neckColumnOf, hairShadeHue, bareTilesOf } from "../../src/story/lighting.js";
 +
 +const image = (w, h, f) => {
 +  const px = new Uint8Array(w * h * 4);
@@ -7963,6 +8022,19 @@ index 0000000..2bd69ce
 +  assert.equal(rimSpreadOf({ presets: { stage: {} } }, "a", { p: "stage" }, "stage"), 0);
 +  const read = { mean: [0.5, 0.5, 0.5], meanL: 0.5, dir: [0, 1], src: [0.5, 0.5] };
 +  assert.equal(resolveStage({ ...rules, stages: { a: { p: "stage" } } }, "a", null, read).rimSpread, 2);
++});
++
++test("bareHair: all, by the models' names, or by the ids of their ornaments", () => {
++  assert.equal(bareTilesOf(false), false);
++  assert.equal(bareTilesOf(undefined), false);
++  assert.equal(bareTilesOf(true), true);
++  assert.equal(bareTilesOf([]), false);
++  assert.equal(bareTilesOf({}), false);
++  assert.deepEqual([...bareTilesOf(["a"])], [["a", null]]);
++  const m = bareTilesOf({ a: true, b: ["ArtMesh1"], c: false });
++  assert.deepEqual([...m.keys()], ["a", "b"]);
++  assert.equal(m.get("a"), null);
++  assert.ok(m.get("b").has("ArtMesh1"));
 +});
 diff --git a/tests/unit/story-core.test.mjs b/tests/unit/story-core.test.mjs
 index 0d89c6a..b3484b3 100644

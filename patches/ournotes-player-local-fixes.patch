@@ -1865,10 +1865,10 @@ index 0000000..a5651ed
 +               rigOf } = depthKit();
 diff --git a/src/story/lighting-parts.js b/src/story/lighting-parts.js
 new file mode 100644
-index 0000000..4154bd2
+index 0000000..1ff1ffb
 --- /dev/null
 +++ b/src/story/lighting-parts.js
-@@ -0,0 +1,1818 @@
+@@ -0,0 +1,1823 @@
 +import { UnityProgram, sharedProgram } from "../engine/glsl.js";
 +import { untracked } from "../engine/gltrack.js";
 +import { GLTarget } from "../engine/texture.js";
@@ -2229,6 +2229,8 @@ index 0000000..4154bd2
 +    this.armSides = false;                 // the arms' side (lighting-depth.js armParts) in the info's b: + 0.125 the
 +                                           // left's, + 0.25 the right's (lighting.js armSideOf: the other arm drawn over
 +                                           // one is not it; false: both arms one layer, as before; setLighting armSides)
++    this.bodyNear = false;                 // (bodyToneNear: a Map of model name -> null | the Set of its parts' ids) the body's parts
++                                           // with no multiply of their own: the nearest like part's, as an arm's
 +    this.bodyTone = false;                 // (armTone "near") the body's (1) parts with no multiply of their own too: the
 +                                           // nearest like part's where of the other hue than the model's mean (toneB;
 +                                           // 2026-12-09: 蛍's white bodice had the model's mean, a pink, her skirt its own
@@ -3406,7 +3408,10 @@ index 0000000..4154bd2
 +      const ft = this.faceTone && (il === 2 || this.faceTone === "skin" && il === 1 && layerOf(it, m) === 4)
 +        && b[i * 3] - b[i * 3 + 2] > TONE_WARM ? this._faceTone(m, i) : null;
 +      const ot = ht || ft;
++      // (bodyNear) the body's (1) named, as an arm's
++      const nm = this.bodyNear instanceof Map ? this.bodyNear.get(d.ch.name) : undefined, near = nm === undefined ? false : nm || true;
 +      const tt = this.armTone === "near" && il === 6 ? (this.armToneHue ? m.toneNH : m.toneN)
++        : near && il === 1 && (near === true || near.has(r.id)) ? m.toneNH
 +        : this.armTone === "near" && this.bodyTone && il === 1 ? m.toneB : this.propTone && il === 7 ? m.toneG : t;
 +      // (whole) the figures all of whose parts are the whole (3): no head found (stills, stamps)
 +      whole.set(d, (whole.get(d) ?? true) && il === 3);
@@ -3850,10 +3855,10 @@ index 0000000..63fee25
 +};
 diff --git a/src/story/lighting.js b/src/story/lighting.js
 new file mode 100644
-index 0000000..4a3ac07
+index 0000000..ba3f83a
 --- /dev/null
 +++ b/src/story/lighting.js
-@@ -0,0 +1,3019 @@
+@@ -0,0 +1,3020 @@
 +import { UnityProgram } from "../engine/glsl.js";
 +import { untracked } from "../engine/gltrack.js";
 +import { GLTarget } from "../engine/texture.js";
@@ -5830,7 +5835,7 @@ index 0000000..4a3ac07
 +
 +  // local fork (the parts editor, docs/parts-editor.md): parts, the hand-made layers (app/parts-manual.json;
 +  // lighting-parts.js setOverrides)
-+  configure({ mode, rules, moment, bareHair, style, depth, side, why, parts, order, size, nape, hair, hairLight, hairHue, whole, both, bothW, bothTilt, bothSide, armTone, bothLitK, bothLitSoft, sideBoth, sideBothK, cloth, clothLight, edgeSkin, skinSoft, skinTone, lean, edgeHalf, direct, depthUsed, edgeFlat, edgeRows, drawPlan, drawPlanCode, armToneHue, armSides, handOverHair, propOverHair, bodyTone, propTone, faceTone, partsLite, compileAsync, rigAhead, shareShaders, neckFirstFrame, neckByLayer, sheerParts, armOverFar, armOverSeen, overLitSkip, sideLightHair, sideLightSoft, lightHome, bounceFace, faceGap, napeFar, thinArm, armTopEdge, armAcross, neckColumn, readAsync, shadeOnce, cull, batch, bodyArmEdge, ears, setModels } = {}) {
++  configure({ mode, rules, moment, bareHair, bodyToneNear, style, depth, side, why, parts, order, size, nape, hair, hairLight, hairHue, whole, both, bothW, bothTilt, bothSide, armTone, bothLitK, bothLitSoft, sideBoth, sideBothK, cloth, clothLight, edgeSkin, skinSoft, skinTone, lean, edgeHalf, direct, depthUsed, edgeFlat, edgeRows, drawPlan, drawPlanCode, armToneHue, armSides, handOverHair, propOverHair, bodyTone, propTone, faceTone, partsLite, compileAsync, rigAhead, shareShaders, neckFirstFrame, neckByLayer, sheerParts, armOverFar, armOverSeen, overLitSkip, sideLightHair, sideLightSoft, lightHome, bounceFace, faceGap, napeFar, thinArm, armTopEdge, armAcross, neckColumn, readAsync, shadeOnce, cull, batch, bodyArmEdge, ears, setModels } = {}) {
 +    // (local fork, 2026-12-10) setModels: the names of the models whose parts are set by hand, or null (all): the
 +    // others get no side shade, edge shade (nor its nape and hair edge) and no hand-set hair shade colour, the
 +    // background's light and shadow colours, rim and bounce as before (docs/languages-and-updates.md 8.3)
@@ -5882,6 +5887,7 @@ index 0000000..4a3ac07
 +    if (cull !== undefined) this.cull = this.parts.cull = !!cull;
 +    if (batch !== undefined) this.parts.batch = !!batch;
 +    if (armTopEdge !== undefined) { this.armTopEdge = !!armTopEdge; this.cur = null; }
++    if (bodyToneNear !== undefined) { this.parts.bodyNear = bareTilesOf(bodyToneNear); this.cur = null; }
 +    if (bareHair !== undefined) { this.bareHair = this.parts.bareTiles = bareTilesOf(bareHair); this.cur = null; }
 +    if (bodyArmEdge !== undefined) { this.bodyArmEdge = this.parts.bodyTiles = !!bodyArmEdge; this.cur = null; }
 +    if (propOverHair !== undefined) { this.propOverHair = !!propOverHair; this.cur = null; }
